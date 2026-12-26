@@ -282,8 +282,8 @@ def _render_chart(df: pd.DataFrame, smc: Dict[str, Any], mode: str, verdict: Dic
 
 if "verdicts" not in st.session_state:
     st.session_state["verdicts"] = {}
-if "copilot_messages" not in st.session_state:
-    st.session_state["copilot_messages"] = []
+if "copilot_chats" not in st.session_state:
+    st.session_state["copilot_chats"] = {}
 
 # ------------------------------------------------------------------------------
 # Header & Top Controls
@@ -581,23 +581,45 @@ with st.sidebar:
 
     st.divider()
 
-    for msg in st.session_state["copilot_messages"][-8:]:
-        role_label = "You" if msg["role"] == "user" else "Copilot"
-        st.markdown(f"**{role_label}:** {msg['content']}")
+    chat_key = f"{symbol}|{mode}"
+    chat_history: List[Dict[str, str]] = st.session_state["copilot_chats"].get(chat_key, [])[-6:]
 
-    user_q = st.text_input("Ask about this chart structure:", key="copilot_input", placeholder="Why is this setup WAIT?")
-    if st.button("Ask Copilot", use_container_width=True) and user_q.strip():
-        st.session_state["copilot_messages"].append({"role": "user", "content": user_q.strip()})
+    for msg in chat_history:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+    user_q = st.text_input(
+        "Ask about this chart structure:",
+        key=f"copilot_input_{symbol}_{mode}",
+        placeholder="Why is this setup WAIT?",
+    )
+    btn_ask, btn_clear = st.columns([2, 1])
+    with btn_ask:
+        ask_clicked = st.button("Ask Copilot", use_container_width=True)
+    with btn_clear:
+        clear_clicked = st.button("Clear Chat", use_container_width=True, disabled=not chat_history)
+
+    if clear_clicked:
+        st.session_state["copilot_chats"][chat_key] = []
+        st.rerun()
+
+    if ask_clicked and user_q.strip():
+        prior_history = list(chat_history)
+        question_text = user_q.strip()
         with st.spinner("Analyzing live structure..."):
             reply = ai_engine.ask_copilot(
-                question=user_q.strip(),
+                question=question_text,
                 smc_json=smc,
                 verdict_json=active_verdict,
                 mode=mode,
+                chat_history=prior_history,
             )
-        st.session_state["copilot_messages"].append({"role": "assistant", "content": reply})
-        st.rerun()
-
-    if st.session_state["copilot_messages"] and st.button("Clear Chat", use_container_width=True):
-        st.session_state["copilot_messages"] = []
+        updated_history = (
+            prior_history
+            + [
+                {"role": "user", "content": question_text},
+                {"role": "assistant", "content": reply},
+            ]
+        )[-6:]
+        st.session_state["copilot_chats"][chat_key] = updated_history
         st.rerun()

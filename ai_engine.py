@@ -325,6 +325,7 @@ def ask_copilot(
     smc_json: Dict[str, Any],
     verdict_json: Optional[Dict[str, Any]] = None,
     mode: str = "INTRADAY",
+    chat_history: Optional[List[Dict[str, str]]] = None,
 ) -> str:
     """Interrogate any live setup in plain English grounded strictly in SMC + verdict JSON."""
     q = (question or "").strip()
@@ -335,12 +336,30 @@ def ask_copilot(
     if norm_mode not in ("INTRADAY", "SWING"):
         norm_mode = "INTRADAY"
 
+    history_lines: List[str] = []
+    for msg in (chat_history or [])[-6:]:
+        role = msg.get("role", "")
+        content = str(msg.get("content", "")).strip()
+        if not content:
+            continue
+        speaker = "Trader" if role == "user" else "Copilot"
+        history_lines.append(f"- **{speaker}:** {content}")
+
+    history_block = (
+        f"### Recent Conversation History (last {len(history_lines)} messages):\n"
+        + "\n".join(history_lines)
+        + "\n\n"
+        if history_lines
+        else ""
+    )
+
     compact_smc = _compact_smc_for_prompt(smc_json, norm_mode)
     prompt = (
         f"### Active Mode: {norm_mode} | Symbol: {smc_json.get('symbol')}\n"
         f"### Live SMC Structure (JSON):\n```json\n{json.dumps(compact_smc, indent=2)}\n```\n\n"
         f"### Latest AI Verdict (JSON):\n```json\n{json.dumps(verdict_json or {}, indent=2)}\n```\n\n"
-        f"### Trader's Question:\n{q}\n"
+        f"{history_block}"
+        f"### Trader's Follow-Up / Question:\n{q}\n"
     )
 
     try:
