@@ -1,0 +1,357 @@
+"""
+Phase 5: Automated 24/7 Telegram Signal Scanner (`alert_worker.py`).
+
+Monitors every symbol in `watchlist.json` for BOTH `INTRADAY` and `SWING` models:
+1. Runs `smc_detector.py` FIRST in pure Python (0 Gemini API tokens if price is NOT
+   inside/tapping an active `1h`/`4h` OB or if LTF displacement is False).
+2. Calls `ai_engine.evaluate_setup()` ONLY when `prefilter_pass == True`.
+3. Deduplicates alerts per `(model, symbol, candle_timestamp, verdict)` in `alert_history.json`.
+4. Logs every alerted trade setup into `trade_journal.csv`.
+5. Sends formatted Telegram alerts with robust timeout & exponential backoff retries
+   in case the local ISP throttles `api.telegram.org`.
+
+CLI Usage:
+    python alert_worker.py --once          # run a single scan cycle and exit
+    python alert_worker.py --test-telegram # send a test delivery message and exit
+    python alert_worker.py                 # run continuous loop aligned to 10m/15m closes
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import logging
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+from dotenv import load_dotenv
+
+import ai_engine
+import data_fetcher
+import smc_detector
+from strategy_backtester import load_watchlist
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+PROJECT_DIR = Path(__file__).resolve().parent
+ALERT_HISTORY_PATH = PROJECT_DIR / "alert_history.json"
+TRADE_JOURNAL_PATH = PROJECT_DIR / "trade_journal.csv"
+
+JOURNAL_COLUMNS = [
+    "Date",
+    "Model",
+    "Symbol",
+    "Direction",
+    "Entry",
+    "SL",
+    "TP",
+    "RR",
+    "Outcome",
+    "Notes",
+]
+
+# ------------------------------------------------------------------------------
+# Persistence Helpers (`alert_history.json` & `trade_journal.csv`)
+# ------------------------------------------------------------------------------
+
+def load_alert_history() -> Dict[str, Any]:
+    if not ALERT_HISTORY_PATH.exists():
+        return {}
+    try:
+        data = json.loads(ALERT_HISTORY_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_alert_history(history: Dict[str, Any]) -> None:
+    ALERT_HISTORY_PATH.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+
+def append_trade_journal(
+    model: str,
+    symbol: str,
+    verdict: Dict[str, Any],
+    notes: str = "",
+) -> None:
+    file_exists = TRADE_JOURNAL_PATH.exists()
+    with TRADE_JOURNAL_PATH.open("a", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        if not file_exists:
+            writer.writerow(JOURNAL_COLUMNS)
+        writer.writerow([
+            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            model,
+            symbol,
+            verdict.get("verdict", ""),
+            verdict.get("entry_price", 0.0),
+            verdict.get("stop_loss", 0.0),
+            verdict.get("target_price", 0.0),
+            verdict.get("risk_reward", 0.0),
+            "OPEN",
+            notes,
+        ])
+
+
+# ------------------------------------------------------------------------------
+# Resilient Telegram Delivery (ISP throttling / timeout retries)
+# ------------------------------------------------------------------------------
+
+def send_telegram_message(
+    text: str,
+    parse_mode: str = "HTML",
+    max_retries: int = 3,
+    timeouts: Tuple[int, ...] = (12, 20, 30),
+    backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+) -> Tuple[bool, str]:
+    """
+    Send a Telegram message via Bot API with progressive timeouts, exponential
+    backoff, and clean error reporting for throttled/unreachable networks.
+    """
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+    if not token or token == "your_telegram_bot_token_here":
+        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
+    if not chat_id or chat_id == "your_telegram_chat_id_here":
+        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": parse_mode,
+        "disable_web_page_preview": True,
+    }
+
+    last_error = "Unknown error"
+    for attempt in range(1, max_retries + 1):
+        timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
+        try:
+            resp = requests.post(url, json=payload, timeout=(timeout, timeout))
+            if resp.status_code == 200:
+                return True, f"Delivered (attempt {attempt}/{max_retries})."
+
+            # Rate-limited or transient Telegram server error -> retry
+            if resp.status_code == 429 or resp.status_code >= 500:
+                retry_after = 0.0
+                try:
+                    retry_after = float(resp.json().get("parameters", {}).get("retry_after", 0))
+                except Exception:
+                    pass
+                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                if attempt < max_retries:
+                    wait = max(retry_after, backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)])
+                    logger.warning("Telegram transient error (%s). Retrying in %.1fs...", last_error, wait)
+                    time.sleep(wait)
+                    continue
+                return False, last_error
+
+            # Non-retryable 4xx (e.g., invalid token or chat_id)
+            return False, f"HTTP {resp.status_code}: {resp.text[:240]}"
+
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < max_retries:
+                wait = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
+                logger.warning(
+                    "Telegram request attempt %d/%d failed (%s). Possible ISP throttling; retrying in %.1fs...",
+                    attempt, max_retries, last_error, wait,
+                )
+                time.sleep(wait)
+                continue
+        except requests.exceptions.RequestException as exc:
+            return False, f"RequestException: {exc}"
+
+    return False, f"Failed after {max_retries} attempts: {last_error}"
+
+
+def test_telegram_connection() -> Tuple[bool, str]:
+    """Send a quick verification ping to confirm Telegram delivery."""
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    msg = (
+        "<b>✅ ICT/SMC Futures Intel — Telegram Connected</b>\n"
+        f"Timestamp: <code>{html.escape(now_str)}</code>\n"
+        "Models Active: <code>INTRADAY (1D→1H→10m/15m)</code> &amp; <code>SWING (1W→4H→15m)</code>\n"
+        "Quota Mode: Pure-Python SMC pre-filter enabled."
+    )
+    return send_telegram_message(msg, parse_mode="HTML")
+
+
+def format_alert_message(
+    model: str,
+    symbol: str,
+    verdict: Dict[str, Any],
+    smc_json: Dict[str, Any],
+) -> str:
+    direction = verdict.get("verdict", "WAIT")
+    icon = "🟢" if direction == "LONG" else "🔴"
+    model_info = smc_json.get("models", {}).get(model, {})
+    ob = model_info.get("active_intermediate_ob") or {}
+    ob_str = f"{ob.get('timeframe', '')} {ob.get('direction', '')} [{ob.get('bottom')} – {ob.get('top')}]" if ob else "N/A"
+    target_label = "PDH/PDL" if model == "INTRADAY" else "PWH/PWL"
+
+    return (
+        f"{icon} <b>ICT/SMC SIGNAL — {html.escape(direction)}</b>\n"
+        f"Model: <code>{html.escape(model)}</code> | Symbol: <code>{html.escape(symbol)}</code>\n"
+        f"Confidence: <code>{verdict.get('confidence', 0)}%</code>\n"
+        f"Active OB Zone: <code>{html.escape(ob_str)}</code>\n"
+        f"Entry: <code>{verdict.get('entry_price')}</code>\n"
+        f"Stop-Loss: <code>{verdict.get('stop_loss')}</code>\n"
+        f"Target ({target_label}): <code>{verdict.get('target_price')}</code>\n"
+        f"R:R: <code>{verdict.get('risk_reward')}</code>\n"
+        f"Invalidation: {html.escape(str(verdict.get('invalidation_rule', 'N/A')))}\n\n"
+        f"<i>{html.escape(str(verdict.get('reasoning', ''))[:400])}</i>"
+    )
+
+
+# ------------------------------------------------------------------------------
+# Single Scan Cycle & Candle-Close Scheduler
+# ------------------------------------------------------------------------------
+
+def _latest_ltf_timestamp(smc_json: Dict[str, Any], model: str) -> str:
+    triggers = smc_json.get("models", {}).get(model, {}).get("ltf_triggers", {})
+    ts_list = [
+        t.get("latest_candle_timestamp")
+        for t in triggers.values()
+        if isinstance(t, dict) and t.get("latest_candle_timestamp")
+    ]
+    return max(ts_list) if ts_list else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+
+
+def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Run one pure-Python pre-filtered scan across all watchlist symbols."""
+    watchlist = symbols or load_watchlist()
+    history = load_alert_history()
+    news = data_fetcher.get_macro_news(limit_per_feed=2, max_total=6)
+
+    stats = {
+        "symbols_scanned": 0,
+        "gemini_calls": 0,
+        "alerts_sent": 0,
+        "errors": [],
+    }
+
+    for symbol in watchlist:
+        try:
+            market_data = data_fetcher.fetch_multi_timeframe(symbol)
+            smc_json = smc_detector.analyze_all_timeframes(symbol, market_data=market_data)
+            stats["symbols_scanned"] += 1
+        except Exception as exc:
+            msg = f"{symbol} fetch/detect failed: {exc}"
+            logger.error(msg)
+            stats["errors"].append(msg)
+            continue
+
+        for mode in ("INTRADAY", "SWING"):
+            model_state = smc_json.get("models", {}).get(mode, {})
+            if not model_state.get("prefilter_pass"):
+                logger.info("[%s] %s: Pre-filter WAIT (0 Gemini tokens used).", mode, symbol)
+                continue
+
+            candle_ts = _latest_ltf_timestamp(smc_json, mode)
+            dedup_prefix = f"{mode}|{symbol}|{candle_ts}|"
+            if any(k.startswith(dedup_prefix) for k in history):
+                logger.info("[%s] %s: Already evaluated/alerted for %s.", mode, symbol, candle_ts)
+                continue
+
+            logger.info("[%s] %s: OB tap + LTF displacement CONFIRMED -> calling Gemini...", mode, symbol)
+            stats["gemini_calls"] += 1
+            verdict = ai_engine.evaluate_setup(
+                symbol=symbol,
+                mode=mode,
+                smc_json=smc_json,
+                flow_data=market_data.get("flow"),
+                news_data=news,
+            )
+
+            direction = verdict.get("verdict", "WAIT")
+            if direction not in ("LONG", "SHORT"):
+                logger.info("[%s] %s: Gemini gatekeeper returned WAIT.", mode, symbol)
+                continue
+
+            alert_key = f"{dedup_prefix}{direction}"
+            message = format_alert_message(mode, symbol, verdict, smc_json)
+            ok, detail = send_telegram_message(message)
+            if ok:
+                stats["alerts_sent"] += 1
+                history[alert_key] = {
+                    "symbol": symbol,
+                    "model": mode,
+                    "verdict": direction,
+                    "candle_timestamp": candle_ts,
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "entry_price": verdict.get("entry_price"),
+                    "stop_loss": verdict.get("stop_loss"),
+                    "target_price": verdict.get("target_price"),
+                }
+                save_alert_history(history)
+                append_trade_journal(mode, symbol, verdict, notes=f"Candle {candle_ts}")
+                logger.info("[%s] %s: Telegram alert sent (%s).", mode, symbol, detail)
+            else:
+                err_msg = f"[{mode}] {symbol} Telegram send failed: {detail}"
+                logger.error(err_msg)
+                stats["errors"].append(err_msg)
+
+    return stats
+
+
+def _seconds_until_next_close(buffer_seconds: int = 8) -> float:
+    """
+    Sleep until the next 10-minute or 15-minute UTC candle close (+ small buffer
+    so exchange candles are finalized before fetching).
+    """
+    now = datetime.now(timezone.utc)
+    # Candidate minutes: 0, 10, 15, 20, 30, 40, 45, 50
+    marks = (0, 10, 15, 20, 30, 40, 45, 50, 60)
+    next_min = next(m for m in marks if m > now.minute)
+    target = now.replace(second=0, microsecond=0)
+    if next_min == 60:
+        target = target.replace(minute=0) + timedelta(hours=1)
+    else:
+        target = target.replace(minute=next_min)
+    target += timedelta(seconds=buffer_seconds)
+    return max(5.0, (target - now).total_seconds())
+
+
+def run_forever() -> None:
+    logger.info("Starting 24/7 ICT/SMC alert worker (aligned to 10m & 15m closes)...")
+    while True:
+        try:
+            summary = run_scan_once()
+            logger.info("Scan complete: %s", summary)
+        except Exception as exc:
+            logger.exception("Unhandled scanner error: %s", exc)
+        wait_sec = _seconds_until_next_close()
+        logger.info("Sleeping %.0f seconds until next 10m/15m candle close...", wait_sec)
+        time.sleep(wait_sec)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="ICT/SMC Futures Telegram Alert Worker")
+    parser.add_argument("--once", action="store_true", help="Run a single scan cycle and exit.")
+    parser.add_argument("--test-telegram", action="store_true", help="Send a test Telegram message and exit.")
+    args = parser.parse_args()
+
+    if args.test_telegram:
+        success, info = test_telegram_connection()
+        print(f"Telegram Test: {'SUCCESS' if success else 'FAILED'} — {info}")
+        raise SystemExit(0 if success else 1)
+
+    if args.once:
+        result = run_scan_once()
+        print(json.dumps(result, indent=2))
+    else:
+        run_forever()

@@ -1,0 +1,335 @@
+"""
+Phase 3: Rule-Grounded AI Verdict Engine & Strategy Copilot (`google-genai`).
+
+Uses Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`, configurable via `GEMINI_MODEL`)
+with a strict non-negotiable gatekeeper prompt so the AI never hallucinates or forces
+a trade outside your ICT/SMC playbook:
+- INTRADAY: 1D POI/Liquidity -> 1H Displacement & Active OB -> 10m/15m Displacement (+ optional MSS) -> Opposite 1D Liquidity/POI
+- SWING:    1W POI/Liquidity -> 4H Displacement & Active OB -> 15m Displacement (+ optional MSS) -> Opposite 4H or 1W Liquidity/POI
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from typing import Any, Dict, List, Optional
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+REQUIRED_VERDICT_KEYS = [
+    "verdict",
+    "confidence",
+    "step1_htf_bias",
+    "step2_htf_ob_status",
+    "step3_ltf_trigger",
+    "step4_target_liquidity",
+    "entry_price",
+    "stop_loss",
+    "target_price",
+    "risk_reward",
+    "invalidation_rule",
+    "reasoning",
+]
+
+SYSTEM_INSTRUCTION = """You are a strict, institutional top-down ICT/SMC futures trading analyst.
+You ONLY evaluate setups using the deterministic Python-detected market structure coordinates provided in the JSON input. Never invent price levels that are not grounded in the provided data.
+
+You support two exact, non-negotiable strategy models:
+
+1. **INTRADAY FUTURES MODEL** (`mode == "INTRADAY"`):
+   - Step 1 (HTF Bias): Must align with Daily (`1D`) POI-to-POI or Daily Liquidity cycle (e.g., sweep of PDL or tap into 1D Bullish OB = Bullish Bias; sweep of PDH or tap into 1D Bearish OB = Bearish Bias).
+   - Step 2 (Intermediate POI): Must have confirmed `1H` displacement and price currently inside or rejecting from an active `1H` Order Block in the Daily bias direction.
+   - Step 3 (LTF Trigger): Must confirm `10m` or `15m` displacement (with optional MSS confirmation) out of the `1H` OB in the Daily bias direction.
+   - Step 4 (Target): Set Take-Profit to the nearest unmitigated opposite Daily Liquidity (`PDH`/`PDL` or equal Daily highs/lows) or opposing `1D` POI.
+
+2. **SWING FUTURES MODEL** (`mode == "SWING"`):
+   - Step 1 (HTF Bias): Must align with Weekly (`1W`) POI-to-POI or Weekly Liquidity cycle.
+   - Step 2 (Intermediate POI): Must have confirmed `4H` displacement and price currently inside or rejecting from an active `4H` Order Block in the Weekly bias direction.
+   - Step 3 (LTF Trigger): Must confirm `15m` displacement (with optional MSS confirmation) out of the `4H` OB in the Weekly bias direction.
+   - Step 4 (Target): Set Take-Profit to the nearest unmitigated opposite `4H` POI/Liquidity or Weekly Liquidity/POI (`PWH`/`PWL`).
+
+**STRICT GATEKEEPER RULE (NON-NEGOTIABLE):**
+- If ANY of Steps 1, 2, or 3 are unmet, neutral, or conflicting, you MUST return `"verdict": "WAIT"`.
+- When returning `"WAIT"`, set `entry_price`, `stop_loss`, `target_price`, and `risk_reward` to `0.0`, and explicitly state which step(s) are pending.
+- Never force a trade. Precision and capital preservation override trade frequency.
+- Only return `"LONG"` or `"SHORT"` when Steps 1, 2, and 3 ALL align in the exact same direction AND a sensible opposing target exists for Step 4.
+
+**REQUIRED OUTPUT FORMAT:**
+Return ONLY a valid JSON object containing these exact keys:
+- `verdict`: `"LONG"`, `"SHORT"`, or `"WAIT"`
+- `confidence`: integer `0` to `100`
+- `step1_htf_bias`: string starting with `"PASS:"`, `"PENDING:"`, or `"CONFLICT:"` + concise evidence with exact prices
+- `step2_htf_ob_status`: string starting with `"PASS:"`, `"PENDING:"`, or `"CONFLICT:"` + concise evidence with exact prices
+- `step3_ltf_trigger`: string starting with `"PASS:"`, `"PENDING:"`, or `"CONFLICT:"` + concise evidence with exact prices
+- `step4_target_liquidity`: string starting with `"PASS:"` or `"PENDING:"` + nearest target name & exact price
+- `entry_price`: number (`0.0` if WAIT)
+- `stop_loss`: number (`0.0` if WAIT)
+- `target_price`: number (`0.0` if WAIT)
+- `risk_reward`: number (`0.0` if WAIT)
+- `invalidation_rule`: string describing exact invalidation candle close / level
+- `reasoning`: concise institutional summary grounded strictly in the provided SMC JSON, flow data, and macro headlines
+"""
+
+COPILOT_SYSTEM_INSTRUCTION = """You are a grounded ICT/SMC Strategy Copilot for futures trading.
+Answer the trader's question in plain, direct English using ONLY the provided live SMC JSON, current verdict JSON, and market context.
+- Quote exact price levels (PWH/PWL, PDH/PDL, Order Blocks, FVGs, MSS levels, current price) from the data.
+- Never fabricate levels or override the strict gatekeeper checklist.
+- If a setup is WAIT, explain clearly what exact price action or candle close would flip the missing step(s) to PASS.
+- Keep responses concise, structured, and practical.
+"""
+
+
+def _get_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or api_key == "your_gemini_api_key_here":
+        raise RuntimeError(
+            "GEMINI_API_KEY is missing or still set to placeholder in .env."
+        )
+    return genai.Client(api_key=api_key)
+
+
+def _extract_json(raw_text: str) -> Dict[str, Any]:
+    """Safely parse JSON from model output even if wrapped in markdown fences."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty response from Gemini.")
+
+    # Direct parse
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # Strip ```json ... ``` fences
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if fenced:
+        return json.loads(fenced.group(1))
+
+    # Extract first {...} block
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return json.loads(text[start : end + 1])
+
+    raise ValueError(f"Could not parse JSON from model output: {text[:240]}")
+
+
+def _normalize_verdict(data: Dict[str, Any], fallback_reason: str = "") -> Dict[str, Any]:
+    """Ensure all required keys exist and gatekeeper invariants hold."""
+    verdict = str(data.get("verdict", "WAIT")).upper().strip()
+    if verdict not in ("LONG", "SHORT", "WAIT"):
+        verdict = "WAIT"
+
+    def _to_float(val: Any) -> float:
+        try:
+            f = float(val)
+            return round(f, 6) if abs(f) < 10 else round(f, 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _to_int(val: Any) -> int:
+        try:
+            return max(0, min(100, int(round(float(val)))))
+        except (TypeError, ValueError):
+            return 0
+
+    normalized = {
+        "verdict": verdict,
+        "confidence": _to_int(data.get("confidence", 0)),
+        "step1_htf_bias": str(data.get("step1_htf_bias", "PENDING: Not evaluated.")),
+        "step2_htf_ob_status": str(data.get("step2_htf_ob_status", "PENDING: Not evaluated.")),
+        "step3_ltf_trigger": str(data.get("step3_ltf_trigger", "PENDING: Not evaluated.")),
+        "step4_target_liquidity": str(data.get("step4_target_liquidity", "PENDING: Not evaluated.")),
+        "entry_price": _to_float(data.get("entry_price", 0.0)),
+        "stop_loss": _to_float(data.get("stop_loss", 0.0)),
+        "target_price": _to_float(data.get("target_price", 0.0)),
+        "risk_reward": _to_float(data.get("risk_reward", 0.0)),
+        "invalidation_rule": str(data.get("invalidation_rule", "N/A")),
+        "reasoning": str(data.get("reasoning", fallback_reason)),
+    }
+
+    # Defensive gatekeeper invariant
+    if verdict == "WAIT":
+        normalized["entry_price"] = 0.0
+        normalized["stop_loss"] = 0.0
+        normalized["target_price"] = 0.0
+        normalized["risk_reward"] = 0.0
+
+    return normalized
+
+
+def _compact_smc_for_prompt(smc_json: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """Keep the Gemini prompt focused, crisp, and token-efficient."""
+    model_data = smc_json.get("models", {}).get(mode, {})
+    liq = smc_json.get("liquidity", {})
+    tfs = smc_json.get("timeframes", {})
+    relevant_tfs = ("1d", "1h", "15m", "10m") if mode == "INTRADAY" else ("1w", "4h", "15m")
+
+    compact_tfs: Dict[str, Any] = {}
+    for tf in relevant_tfs:
+        info = tfs.get(tf, {})
+        compact_tfs[tf] = {
+            "last_candle_timestamp": info.get("last_candle_timestamp"),
+            "last_close": info.get("last_close"),
+            "atr14": info.get("atr14"),
+            "recent_displacements": info.get("recent_displacements", [])[-4:],
+            "active_fvgs": info.get("active_fvgs", [])[-4:],
+            "active_order_blocks": info.get("active_order_blocks", [])[:3],
+        }
+
+    return {
+        "symbol": smc_json.get("symbol"),
+        "mode": mode,
+        "current_price": smc_json.get("current_price"),
+        "data_source": smc_json.get("data_source"),
+        "analyzed_at": smc_json.get("analyzed_at"),
+        "dealing_range": smc_json.get("dealing_ranges", {}).get(
+            "1d" if mode == "INTRADAY" else "1w", {}
+        ),
+        "key_liquidity": {
+            "pwh": liq.get("pwh"),
+            "pwl": liq.get("pwl"),
+            "pdh": liq.get("pdh"),
+            "pdl": liq.get("pdl"),
+            "equal_levels": liq.get("equal_levels", [])[:6],
+            "recent_sweeps": liq.get("recent_sweeps", [])[-6:],
+        },
+        "model_state": model_data,
+        "timeframes": compact_tfs,
+    }
+
+
+def _wait_fallback(reason: str, model_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Return a clean gatekeeper WAIT verdict when AI evaluation fails or is skipped."""
+    md = model_data or {}
+    return _normalize_verdict(
+        {
+            "verdict": "WAIT",
+            "confidence": 0,
+            "step1_htf_bias": f"PENDING: {md.get('htf_bias', 'UNKNOWN')} — {md.get('htf_bias_reason', 'Unavailable')}",
+            "step2_htf_ob_status": "PENDING: Unable to verify via Gemini.",
+            "step3_ltf_trigger": "PENDING: Unable to verify via Gemini.",
+            "step4_target_liquidity": "PENDING: Waiting for alignment.",
+            "entry_price": 0.0,
+            "stop_loss": 0.0,
+            "target_price": 0.0,
+            "risk_reward": 0.0,
+            "invalidation_rule": "No active trade.",
+            "reasoning": reason,
+        }
+    )
+
+
+def evaluate_setup(
+    symbol: str,
+    mode: str,
+    smc_json: Dict[str, Any],
+    flow_data: Optional[Dict[str, Any]] = None,
+    news_data: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate an ICT/SMC futures setup using Gemini 2.5 Flash under strict gatekeeper rules.
+    `mode` must be `"INTRADAY"` or `"SWING"`.
+    """
+    norm_mode = mode.strip().upper()
+    if norm_mode not in ("INTRADAY", "SWING"):
+        raise ValueError(f"Invalid mode '{mode}'. Expected 'INTRADAY' or 'SWING'.")
+
+    compact_smc = _compact_smc_for_prompt(smc_json, norm_mode)
+    compact_news = [
+        {"source": n.get("source"), "title": n.get("title"), "high_impact": n.get("high_impact")}
+        for n in (news_data or [])[:6]
+    ]
+
+    user_prompt = (
+        f"Evaluate **{symbol.upper()}** under the **{norm_mode}** Futures Model.\n\n"
+        f"### Deterministic SMC Structure (JSON):\n"
+        f"```json\n{json.dumps(compact_smc, indent=2)}\n```\n\n"
+        f"### Derivatives Flow (Open Interest & Funding):\n"
+        f"```json\n{json.dumps(flow_data or smc_json.get('flow', {}), indent=2)}\n```\n\n"
+        f"### Recent Macro & Market Headlines:\n"
+        f"```json\n{json.dumps(compact_news, indent=2)}\n```\n\n"
+        "Apply the strict gatekeeper rule. Return ONLY the required JSON object."
+    )
+
+    try:
+        client = _get_client()
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                temperature=0.1,
+                response_mime_type="application/json",
+            ),
+        )
+        parsed = _extract_json(response.text or "")
+        return _normalize_verdict(parsed)
+    except Exception as exc:
+        logger.error("Gemini evaluate_setup failed for %s (%s): %s", symbol, norm_mode, exc)
+        return _wait_fallback(
+            f"AI evaluation unavailable ({type(exc).__name__}: {exc}). Defaulting safely to WAIT.",
+            model_data=smc_json.get("models", {}).get(norm_mode, {}),
+        )
+
+
+def ask_copilot(
+    question: str,
+    smc_json: Dict[str, Any],
+    verdict_json: Optional[Dict[str, Any]] = None,
+    mode: str = "INTRADAY",
+) -> str:
+    """Interrogate any live setup in plain English grounded strictly in SMC + verdict JSON."""
+    q = (question or "").strip()
+    if not q:
+        return "Ask a question about the current chart structure, Order Blocks, liquidity pools, or pending checklist steps."
+
+    norm_mode = mode.strip().upper()
+    if norm_mode not in ("INTRADAY", "SWING"):
+        norm_mode = "INTRADAY"
+
+    compact_smc = _compact_smc_for_prompt(smc_json, norm_mode)
+    prompt = (
+        f"### Active Mode: {norm_mode} | Symbol: {smc_json.get('symbol')}\n"
+        f"### Live SMC Structure (JSON):\n```json\n{json.dumps(compact_smc, indent=2)}\n```\n\n"
+        f"### Latest AI Verdict (JSON):\n```json\n{json.dumps(verdict_json or {}, indent=2)}\n```\n\n"
+        f"### Trader's Question:\n{q}\n"
+    )
+
+    try:
+        client = _get_client()
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=COPILOT_SYSTEM_INSTRUCTION,
+                temperature=0.2,
+            ),
+        )
+        return (response.text or "").strip() or "No response generated."
+    except Exception as exc:
+        logger.error("Gemini ask_copilot failed: %s", exc)
+        return f"Copilot error ({type(exc).__name__}): {exc}"
+
+
+if __name__ == "__main__":
+    import data_fetcher
+    import smc_detector
+
+    sym = "BTCUSDT"
+    print(f"=== Smoke testing ai_engine.py on {sym} ({MODEL_NAME}) ===")
+    md = data_fetcher.fetch_multi_timeframe(sym, limits={"1w": 60, "1d": 90, "4h": 120, "1h": 150, "15m": 150, "5m": 200})
+    smc = smc_detector.analyze_all_timeframes(sym, market_data=md)
+    news = data_fetcher.get_macro_news(limit_per_feed=2, max_total=4)
+    verdict = evaluate_setup(sym, "INTRADAY", smc, md.get("flow"), news)
+    print(json.dumps(verdict, indent=2))

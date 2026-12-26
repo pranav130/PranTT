@@ -1,0 +1,577 @@
+"""
+Phase 1: Multi-Timeframe Futures Data Engine & 10m Resampler.
+
+Sources:
+- Crypto Futures (BTCUSDT, ETHUSDT, SOLUSDT, PAXGUSDT, etc.):
+  Binance Futures Public REST API (klines, openInterest, premiumIndex) — no key needed.
+- Gold & US Index Futures (XAU_USD / GC=F, NAS100_USD / NQ=F, US30_USD / YM=F, SPX500_USD / ES=F):
+  OANDA v20 practice REST API when OANDA_API_KEY is set in `.env`,
+  with automatic zero-key fallback to yfinance.
+- Automatic `10m` candle generation via 5m OHLCV resampling.
+- Macro & crypto news headlines via feedparser (CoinDesk, ForexFactory, Investing.com).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import feedparser
+import pandas as pd
+import requests
+import yfinance as yf
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------------------------
+# Constants & Symbol Maps
+# ------------------------------------------------------------------------------
+
+BINANCE_FAPI_BASE = "https://fapi.binance.com"
+OANDA_PRACTICE_BASE = "https://api-fxpractice.oanda.com"
+OANDA_LIVE_BASE = "https://api-fxtrade.oanda.com"
+
+CRYPTO_SYMBOLS: List[str] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "PAXGUSDT"]
+
+# Maps canonical display / user symbols -> (OANDA instrument, yfinance ticker)
+TRADFI_SYMBOL_MAP: Dict[str, Dict[str, str]] = {
+    "GC=F": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold Futures (GC=F / XAU_USD)"},
+    "XAU_USD": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold (XAU_USD / GC=F)"},
+    "NQ=F": {"oanda": "NAS100_USD", "yfinance": "NQ=F", "label": "Nasdaq 100 Futures (NQ=F / NAS100_USD)"},
+    "NAS100_USD": {"oanda": "NAS100_USD", "yfinance": "NQ=F", "label": "Nasdaq 100 (NAS100_USD / NQ=F)"},
+    "YM=F": {"oanda": "US30_USD", "yfinance": "YM=F", "label": "Dow Jones Futures (YM=F / US30_USD)"},
+    "US30_USD": {"oanda": "US30_USD", "yfinance": "YM=F", "label": "US30 (US30_USD / YM=F)"},
+    "ES=F": {"oanda": "SPX500_USD", "yfinance": "ES=F", "label": "S&P 500 Futures (ES=F / SPX500_USD)"},
+    "SPX500_USD": {"oanda": "SPX500_USD", "yfinance": "ES=F", "label": "S&P 500 (SPX500_USD / ES=F)"},
+}
+
+TRADFI_SYMBOLS: List[str] = ["GC=F", "NQ=F", "YM=F", "ES=F"]
+SUPPORTED_SYMBOLS: List[str] = CRYPTO_SYMBOLS + TRADFI_SYMBOLS
+
+BASE_TIMEFRAMES: List[str] = ["1w", "1d", "4h", "1h", "15m", "5m"]
+ALL_TIMEFRAMES: List[str] = ["1w", "1d", "4h", "1h", "15m", "10m", "5m"]
+
+DEFAULT_LIMITS: Dict[str, int] = {
+    "1w": 120,
+    "1d": 180,
+    "4h": 250,
+    "1h": 300,
+    "15m": 300,
+    "5m": 400,
+}
+
+OANDA_GRANULARITY_MAP: Dict[str, str] = {
+    "1w": "W",
+    "1d": "D",
+    "4h": "H4",
+    "1h": "H1",
+    "15m": "M15",
+    "5m": "M5",
+}
+
+# yfinance does not support native 4h; we fetch 1h and resample to 4h.
+YFINANCE_INTERVAL_MAP: Dict[str, Dict[str, str]] = {
+    "1w": {"interval": "1wk", "period": "5y"},
+    "1d": {"interval": "1d", "period": "2y"},
+    "4h": {"interval": "1h", "period": "730d"},  # resampled to 4h
+    "1h": {"interval": "1h", "period": "730d"},
+    "15m": {"interval": "15m", "period": "60d"},
+    "5m": {"interval": "5m", "period": "30d"},
+}
+
+NEWS_FEEDS: List[Dict[str, str]] = [
+    {"name": "CoinDesk", "url": "https://www.coindesk.com/arc/outboundfeeds/rss/"},
+    {"name": "ForexFactory", "url": "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"},
+    {"name": "Investing.com", "url": "https://www.investing.com/rss/news.rss"},
+]
+
+HIGH_IMPACT_KEYWORDS = {
+    "fomc", "fed", "powell", "cpi", "ppi", "nfp", "payroll", "inflation",
+    "interest rate", "rate cut", "rate hike", "gdp", "ecb", "boj", "boe",
+    "unemployment", "retail sales", "pce", "treasury", "yield", "tariff",
+    "bitcoin", "btc", "eth", "ethereum", "solana", "gold", "nasdaq", "etf",
+    "sec", "liquidation", "usd", "xau",
+}
+
+OHLCV_AGG = {
+    "open": "first",
+    "high": "max",
+    "low": "min",
+    "close": "last",
+    "volume": "sum",
+}
+
+HTTP_HEADERS = {
+    "User-Agent": "ict-futures-intel/1.0 (personal-research-tool)",
+    "Accept": "application/json, application/xml, text/xml, */*",
+}
+
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+def _empty_ohlcv_df() -> pd.DataFrame:
+    df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    df.index = pd.DatetimeIndex([], tz="UTC", name="timestamp")
+    return df
+
+
+def _standardize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize OHLCV columns, UTC DatetimeIndex, numeric types, and ordering."""
+    if df is None or df.empty:
+        return _empty_ohlcv_df()
+
+    out = df.copy()
+    # Handle yfinance MultiIndex columns cleanly
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = [col[0] if isinstance(col, tuple) else col for col in out.columns]
+
+    out.columns = [str(c).strip().lower() for c in out.columns]
+    for col in ("open", "high", "low", "close"):
+        if col not in out.columns:
+            return _empty_ohlcv_df()
+    if "volume" not in out.columns:
+        out["volume"] = 0.0
+
+    out = out[["open", "high", "low", "close", "volume"]].copy()
+    for col in ("open", "high", "low", "close", "volume"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+
+    out.dropna(subset=["open", "high", "low", "close"], inplace=True)
+    out["volume"] = out["volume"].fillna(0.0)
+
+    if not isinstance(out.index, pd.DatetimeIndex):
+        out.index = pd.to_datetime(out.index, utc=True)
+    elif out.index.tz is None:
+        out.index = out.index.tz_localize("UTC")
+    else:
+        out.index = out.index.tz_convert("UTC")
+
+    out.index.name = "timestamp"
+    out = out[~out.index.duplicated(keep="last")]
+    out.sort_index(inplace=True)
+    return out
+
+
+def is_crypto_symbol(symbol: str) -> bool:
+    sym = symbol.upper().strip()
+    return sym in CRYPTO_SYMBOLS or sym.endswith("USDT") or sym.endswith("BUSD") or sym.endswith("USDC")
+
+
+def resample_to_10m(df_5m: pd.DataFrame) -> pd.DataFrame:
+    """Resample 5m OHLCV candles into 10m OHLCV candles."""
+    if df_5m is None or df_5m.empty:
+        return _empty_ohlcv_df()
+    df_std = _standardize_ohlcv(df_5m)
+    if df_std.empty:
+        return _empty_ohlcv_df()
+    return df_std.resample("10min").agg(OHLCV_AGG).dropna()
+
+
+def _resample_to_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
+    """Resample 1h OHLCV candles into 4h OHLCV candles (for yfinance fallback)."""
+    if df_1h is None or df_1h.empty:
+        return _empty_ohlcv_df()
+    df_std = _standardize_ohlcv(df_1h)
+    if df_std.empty:
+        return _empty_ohlcv_df()
+    return df_std.resample("4h").agg(OHLCV_AGG).dropna()
+
+
+# ------------------------------------------------------------------------------
+# Binance Futures Public API (Crypto)
+# ------------------------------------------------------------------------------
+
+def fetch_binance_klines(
+    symbol: str,
+    interval: str,
+    limit: int = 300,
+    timeout: int = 10,
+) -> pd.DataFrame:
+    """Fetch OHLCV candles from Binance Futures public REST API."""
+    url = f"{BINANCE_FAPI_BASE}/fapi/v1/klines"
+    params = {"symbol": symbol.upper().strip(), "interval": interval, "limit": min(int(limit), 1500)}
+    resp = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    rows = resp.json()
+    if not rows:
+        return _empty_ohlcv_df()
+
+    df = pd.DataFrame(
+        rows,
+        columns=[
+            "open_time", "open", "high", "low", "close", "volume",
+            "close_time", "quote_volume", "trades", "taker_buy_base",
+            "taker_buy_quote", "ignore",
+        ],
+    )
+    df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+    df.set_index("timestamp", inplace=True)
+    return _standardize_ohlcv(df)
+
+
+def fetch_binance_flow(symbol: str, timeout: int = 10) -> Dict[str, Any]:
+    """Fetch Open Interest and Funding Rate / Mark Price from Binance Futures."""
+    sym = symbol.upper().strip()
+    flow: Dict[str, Any] = {
+        "symbol": sym,
+        "source": "binance_futures",
+        "open_interest": None,
+        "open_interest_value_usd": None,
+        "funding_rate": None,
+        "funding_rate_pct": None,
+        "mark_price": None,
+        "index_price": None,
+        "next_funding_time": None,
+        "errors": [],
+    }
+
+    # Open Interest
+    try:
+        oi_resp = requests.get(
+            f"{BINANCE_FAPI_BASE}/fapi/v1/openInterest",
+            params={"symbol": sym},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        oi_resp.raise_for_status()
+        oi_data = oi_resp.json()
+        flow["open_interest"] = float(oi_data["openInterest"])
+    except Exception as exc:
+        flow["errors"].append(f"openInterest: {exc}")
+
+    # Funding Rate & Mark/Index Price
+    try:
+        pi_resp = requests.get(
+            f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex",
+            params={"symbol": sym},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        pi_resp.raise_for_status()
+        pi_data = pi_resp.json()
+        funding_rate = float(pi_data["lastFundingRate"])
+        mark_price = float(pi_data["markPrice"])
+        flow["funding_rate"] = funding_rate
+        flow["funding_rate_pct"] = round(funding_rate * 100.0, 5)
+        flow["mark_price"] = mark_price
+        flow["index_price"] = float(pi_data["indexPrice"])
+        if pi_data.get("nextFundingTime"):
+            flow["next_funding_time"] = datetime.fromtimestamp(
+                int(pi_data["nextFundingTime"]) / 1000.0, tz=timezone.utc
+            ).isoformat()
+        if flow["open_interest"] is not None:
+            flow["open_interest_value_usd"] = round(flow["open_interest"] * mark_price, 2)
+    except Exception as exc:
+        flow["errors"].append(f"premiumIndex: {exc}")
+
+    if not flow["errors"]:
+        flow.pop("errors")
+    return flow
+
+
+# ------------------------------------------------------------------------------
+# OANDA v20 Practice API & yfinance Fallback (Gold & US Indices)
+# ------------------------------------------------------------------------------
+
+def _get_oanda_base_url() -> str:
+    env = os.getenv("OANDA_ENV", "practice").strip().lower()
+    return OANDA_LIVE_BASE if env == "live" else OANDA_PRACTICE_BASE
+
+
+def fetch_oanda_candles(
+    instrument: str,
+    timeframe: str,
+    count: int = 300,
+    timeout: int = 12,
+) -> pd.DataFrame:
+    """Fetch OHLCV candles from OANDA v20 REST API (requires OANDA_API_KEY)."""
+    api_key = os.getenv("OANDA_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("OANDA_API_KEY is not configured in environment.")
+
+    granularity = OANDA_GRANULARITY_MAP.get(timeframe)
+    if not granularity:
+        raise ValueError(f"Unsupported OANDA timeframe: {timeframe}")
+
+    url = f"{_get_oanda_base_url()}/v3/instruments/{instrument}/candles"
+    headers = {**HTTP_HEADERS, "Authorization": f"Bearer {api_key}"}
+    params = {
+        "granularity": granularity,
+        "count": min(int(count), 5000),
+        "price": "M",
+    }
+    resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+    resp.raise_for_status()
+    candles = resp.json().get("candles", [])
+    if not candles:
+        return _empty_ohlcv_df()
+
+    records = []
+    for c in candles:
+        mid = c.get("mid", {})
+        records.append({
+            "timestamp": c["time"],
+            "open": float(mid["o"]),
+            "high": float(mid["h"]),
+            "low": float(mid["l"]),
+            "close": float(mid["c"]),
+            "volume": float(c.get("volume", 0.0)),
+        })
+
+    df = pd.DataFrame(records)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df.set_index("timestamp", inplace=True)
+    return _standardize_ohlcv(df)
+
+
+def fetch_yfinance_candles(
+    ticker: str,
+    timeframe: str,
+    limit: int = 300,
+) -> pd.DataFrame:
+    """Fetch OHLCV candles via yfinance as a zero-key fallback for Gold/Indices."""
+    cfg = YFINANCE_INTERVAL_MAP.get(timeframe)
+    if not cfg:
+        raise ValueError(f"Unsupported yfinance timeframe: {timeframe}")
+
+    df = yf.download(
+        tickers=ticker,
+        period=cfg["period"],
+        interval=cfg["interval"],
+        auto_adjust=False,
+        progress=False,
+        threads=False,
+    )
+    df = _standardize_ohlcv(df)
+    if df.empty:
+        return df
+
+    if timeframe == "4h":
+        df = _resample_to_4h(df)
+
+    if limit and len(df) > limit:
+        df = df.iloc[-int(limit):].copy()
+    return df
+
+
+# ------------------------------------------------------------------------------
+# Unified Multi-Timeframe Fetcher
+# ------------------------------------------------------------------------------
+
+def resolve_tradfi_symbol(symbol: str) -> Dict[str, str]:
+    """Resolve user-supplied TradFi symbol to both OANDA and yfinance identifiers."""
+    key = symbol.strip().upper()
+    if key in TRADFI_SYMBOL_MAP:
+        return TRADFI_SYMBOL_MAP[key]
+    return {"oanda": key, "yfinance": key, "label": key}
+
+
+def fetch_multi_timeframe(
+    symbol: str,
+    limits: Optional[Dict[str, int]] = None,
+    include_flow: bool = True,
+) -> Dict[str, Any]:
+    """
+    Fetch synchronized OHLCV DataFrames across `1w`, `1d`, `4h`, `1h`, `15m`, `5m`
+    plus automatically resampled `10m` candles.
+    """
+    sym = symbol.strip().upper()
+    tf_limits = {**DEFAULT_LIMITS, **(limits or {})}
+    crypto = is_crypto_symbol(sym)
+    data_source = "binance_futures" if crypto else "yfinance"
+    errors: Dict[str, str] = {}
+    timeframes: Dict[str, pd.DataFrame] = {}
+
+    if crypto:
+        for tf in BASE_TIMEFRAMES:
+            try:
+                timeframes[tf] = fetch_binance_klines(sym, tf, limit=tf_limits[tf])
+            except Exception as exc:
+                logger.warning("Binance fetch failed for %s %s: %s", sym, tf, exc)
+                errors[tf] = str(exc)
+                timeframes[tf] = _empty_ohlcv_df()
+        flow = fetch_binance_flow(sym) if include_flow else {}
+    else:
+        resolved = resolve_tradfi_symbol(sym)
+        oanda_key = os.getenv("OANDA_API_KEY", "").strip()
+        use_oanda = bool(oanda_key)
+
+        if use_oanda:
+            data_source = "oanda"
+            oanda_failures = 0
+            for tf in BASE_TIMEFRAMES:
+                try:
+                    timeframes[tf] = fetch_oanda_candles(
+                        resolved["oanda"], tf, count=tf_limits[tf]
+                    )
+                except Exception as exc:
+                    oanda_failures += 1
+                    logger.warning(
+                        "OANDA fetch failed for %s %s (%s), falling back to yfinance.",
+                        resolved["oanda"], tf, exc,
+                    )
+                    try:
+                        timeframes[tf] = fetch_yfinance_candles(
+                            resolved["yfinance"], tf, limit=tf_limits[tf]
+                        )
+                        if data_source == "oanda":
+                            data_source = "oanda+yfinance_fallback"
+                    except Exception as yf_exc:
+                        errors[tf] = f"oanda: {exc}; yfinance: {yf_exc}"
+                        timeframes[tf] = _empty_ohlcv_df()
+            if oanda_failures == len(BASE_TIMEFRAMES):
+                data_source = "yfinance"
+        else:
+            data_source = "yfinance"
+            # Optimization: fetch 1h once and derive 4h cleanly via resampling
+            yf_1h_cache: Optional[pd.DataFrame] = None
+            for tf in BASE_TIMEFRAMES:
+                try:
+                    if tf == "4h":
+                        if yf_1h_cache is None:
+                            yf_1h_cache = fetch_yfinance_candles(
+                                resolved["yfinance"], "1h", limit=max(tf_limits["1h"], tf_limits["4h"] * 4)
+                            )
+                        df_4h = _resample_to_4h(yf_1h_cache)
+                        timeframes["4h"] = df_4h.iloc[-tf_limits["4h"]:].copy() if len(df_4h) > tf_limits["4h"] else df_4h
+                    elif tf == "1h":
+                        if yf_1h_cache is None:
+                            yf_1h_cache = fetch_yfinance_candles(
+                                resolved["yfinance"], "1h", limit=tf_limits["1h"]
+                            )
+                        timeframes["1h"] = (
+                            yf_1h_cache.iloc[-tf_limits["1h"]:].copy()
+                            if len(yf_1h_cache) > tf_limits["1h"]
+                            else yf_1h_cache
+                        )
+                    else:
+                        timeframes[tf] = fetch_yfinance_candles(
+                            resolved["yfinance"], tf, limit=tf_limits[tf]
+                        )
+                except Exception as exc:
+                    logger.warning("yfinance fetch failed for %s %s: %s", resolved["yfinance"], tf, exc)
+                    errors[tf] = str(exc)
+                    timeframes[tf] = _empty_ohlcv_df()
+
+        flow = {
+            "symbol": sym,
+            "source": data_source,
+            "open_interest": None,
+            "funding_rate": None,
+            "funding_rate_pct": None,
+            "note": "Open Interest & Funding Rate are only published natively for Binance crypto perpetuals.",
+        }
+
+    # Always derive 10m candles from 5m OHLCV
+    timeframes["10m"] = resample_to_10m(timeframes.get("5m", _empty_ohlcv_df()))
+
+    result: Dict[str, Any] = {
+        "symbol": sym,
+        "asset_class": "crypto" if crypto else "tradfi",
+        "data_source": data_source,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "timeframes": timeframes,
+        "flow": flow,
+    }
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+# ------------------------------------------------------------------------------
+# Macro & Crypto News via RSS (feedparser)
+# ------------------------------------------------------------------------------
+
+def _is_high_impact(text: str) -> bool:
+    lower = text.lower()
+    return any(kw in lower for kw in HIGH_IMPACT_KEYWORDS)
+
+
+def get_macro_news(
+    limit_per_feed: int = 5,
+    max_total: int = 15,
+    timeout: int = 8,
+) -> List[Dict[str, Any]]:
+    """
+    Fetch recent macro economic events and crypto market headlines from
+    CoinDesk, ForexFactory, and Investing.com RSS/XML feeds.
+    """
+    items: List[Dict[str, Any]] = []
+
+    for feed_cfg in NEWS_FEEDS:
+        name = feed_cfg["name"]
+        url = feed_cfg["url"]
+        try:
+            resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+            resp.raise_for_status()
+            parsed = feedparser.parse(resp.content)
+
+            if name == "ForexFactory" and not parsed.entries:
+                # ForexFactory weekly calendar is custom XML (<event> tags)
+                import xml.etree.ElementTree as ET
+
+                root = ET.fromstring(resp.content)
+                count = 0
+                for ev in root.findall("event"):
+                    impact = (ev.findtext("impact") or "").strip()
+                    if impact.lower() not in ("high", "medium"):
+                        continue
+                    title = (ev.findtext("title") or "").strip()
+                    country = (ev.findtext("country") or "").strip()
+                    date_str = (ev.findtext("date") or "").strip()
+                    time_str = (ev.findtext("time") or "").strip()
+                    forecast = (ev.findtext("forecast") or "").strip()
+                    previous = (ev.findtext("previous") or "").strip()
+                    items.append({
+                        "source": name,
+                        "title": f"[{country} {impact}] {title}",
+                        "published": f"{date_str} {time_str}".strip(),
+                        "summary": f"Forecast: {forecast or 'N/A'} | Previous: {previous or 'N/A'}",
+                        "link": ev.findtext("url") or url,
+                        "high_impact": impact.lower() == "high",
+                    })
+                    count += 1
+                    if count >= limit_per_feed:
+                        break
+                continue
+
+            for entry in parsed.entries[:limit_per_feed]:
+                title = (entry.get("title") or "").strip()
+                summary = (entry.get("summary") or "").strip()
+                published = (entry.get("published") or entry.get("updated") or "").strip()
+                link = (entry.get("link") or url).strip()
+                items.append({
+                    "source": name,
+                    "title": title,
+                    "published": published,
+                    "summary": summary[:280],
+                    "link": link,
+                    "high_impact": _is_high_impact(f"{title} {summary}"),
+                })
+        except Exception as exc:
+            logger.debug("Feed %s skipped: %s", name, exc)
+
+    # Prioritize high-impact items while preserving order within each group
+    items.sort(key=lambda x: (not x["high_impact"], x["source"] != "ForexFactory"))
+    return items[:max_total]
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    print("=== Testing data_fetcher.py ===")
+    sample = fetch_multi_timeframe("BTCUSDT", limits={"1w": 20, "1d": 30, "4h": 40, "1h": 50, "15m": 50, "5m": 60})
+    print(f"Symbol: {sample['symbol']} | Source: {sample['data_source']}")
+    for tf, df in sample["timeframes"].items():
+        print(f"  {tf:>3}: {len(df):>3} candles | last close = {df['close'].iloc[-1] if not df.empty else 'EMPTY'}")
+    print(f"Flow: {sample['flow']}")
+    news = get_macro_news(limit_per_feed=3, max_total=6)
+    print(f"News items fetched: {len(news)}")
+    for n in news[:3]:
+        print(f"  [{n['source']}] {n['title']}")
