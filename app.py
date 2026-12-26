@@ -15,7 +15,9 @@ Features:
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -121,6 +123,37 @@ def cached_fetch_and_analyze(symbol: str) -> Dict[str, Any]:
     smc = smc_detector.analyze_all_timeframes(symbol, market_data=md)
     news = data_fetcher.get_macro_news(limit_per_feed=3, max_total=8)
     return {"market_data": md, "smc": smc, "news": news}
+
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _to_ist_str(value: Any = None) -> str:
+    """Format a datetime/timestamp/ISO string in IST (YYYY-MM-DD HH:MM:SS IST)."""
+    if value is None:
+        return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    if isinstance(value, str) and not value.strip():
+        return ""
+    try:
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    except Exception:
+        return str(value)
+
+
+def _format_df_timestamps_ist(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert any datetime columns in a display DataFrame to IST strings."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_datetime64_any_dtype(out[col]):
+            out[col] = out[col].apply(_to_ist_str)
+    if isinstance(out.index, pd.DatetimeIndex):
+        out.index = out.index.map(_to_ist_str)
+    return out
 
 
 def _status_badge(text: str) -> str:
@@ -357,6 +390,7 @@ with tab_live:
         tf_df = market_data.get("timeframes", {}).get(chart_tf, pd.DataFrame())
         _render_chart(tf_df, smc, mode, active_verdict, chart_key=f"chart_{symbol}_{mode}_{chart_tf}_{len(st.session_state['verdicts'])}")
         st.caption(
+            f"Last updated: **{_to_ist_str(smc.get('analyzed_at'))}** | "
             "Overlay legend — Amber solid: Active 1H/4H OB | Cyan dashed: PDH/PDL | "
             "Purple dotted: PWH/PWL | Blue/Red/Green solid: Entry / SL / TP (when triggered)."
         )
@@ -438,7 +472,8 @@ with tab_live:
             st.write("No RSS headlines fetched.")
         for n in news:
             tag = "🔴 HIGH" if n.get("high_impact") else "⚪ INFO"
-            st.markdown(f"**{tag} [{n.get('source')}]** {n.get('title')} — *{n.get('published', '')}*")
+            pub_ist = _to_ist_str(n.get("published", "")) if n.get("published") else ""
+            st.markdown(f"**{tag} [{n.get('source')}]** {n.get('title')} — *{pub_ist}*")
 
     with st.expander("🔍 Inspect Raw Deterministic SMC JSON"):
         st.code(smc_detector.format_analysis_json(smc), language="json")
@@ -490,13 +525,17 @@ with tab_backtest:
 
             eq = bt_res.get("equity_curve")
             if eq is not None and not eq.empty:
-                st.markdown("#### Equity Curve")
-                st.line_chart(eq)
+                st.markdown("#### Equity Curve (IST)")
+                eq_display = eq.copy()
+                if isinstance(eq_display.index, pd.DatetimeIndex):
+                    idx_utc = eq_display.index.tz_localize("UTC") if eq_display.index.tz is None else eq_display.index.tz_convert("UTC")
+                    eq_display.index = idx_utc.tz_convert(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+                st.line_chart(eq_display)
 
             trades = bt_res.get("trades")
             if trades is not None and not trades.empty:
-                st.markdown("#### Trade Log")
-                st.dataframe(trades, use_container_width=True)
+                st.markdown("#### Trade Log (IST)")
+                st.dataframe(_format_df_timestamps_ist(trades), use_container_width=True)
             else:
                 st.info("No trades triggered with these exact filter settings. Try lowering ATR multiplier or unchecking Require MSS.")
 

@@ -28,7 +28,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
+import pandas as pd
 import requests
 from dotenv import load_dotenv
 
@@ -44,6 +46,25 @@ logger = logging.getLogger(__name__)
 PROJECT_DIR = Path(__file__).resolve().parent
 ALERT_HISTORY_PATH = PROJECT_DIR / "alert_history.json"
 TRADE_JOURNAL_PATH = PROJECT_DIR / "trade_journal.csv"
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def format_ist(value: Any = None) -> str:
+    """Format a datetime/ISO timestamp string in Indian Standard Time (YYYY-MM-DD HH:MM:SS IST)."""
+    if value is None:
+        return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    try:
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    except Exception:
+        return str(value)
+
 
 JOURNAL_COLUMNS = [
     "Date",
@@ -88,7 +109,7 @@ def append_trade_journal(
         if not file_exists:
             writer.writerow(JOURNAL_COLUMNS)
         writer.writerow([
-            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            format_ist(),
             model,
             symbol,
             verdict.get("verdict", ""),
@@ -176,7 +197,7 @@ def send_telegram_message(
 
 def test_telegram_connection() -> Tuple[bool, str]:
     """Send a quick verification ping to confirm Telegram delivery."""
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now_str = format_ist()
     msg = (
         "<b>✅ ICT/SMC Futures Intel — Telegram Connected</b>\n"
         f"Timestamp: <code>{html.escape(now_str)}</code>\n"
@@ -191,6 +212,7 @@ def format_alert_message(
     symbol: str,
     verdict: Dict[str, Any],
     smc_json: Dict[str, Any],
+    candle_ts: Optional[str] = None,
 ) -> str:
     direction = verdict.get("verdict", "WAIT")
     icon = "🟢" if direction == "LONG" else "🔴"
@@ -198,9 +220,13 @@ def format_alert_message(
     ob = model_info.get("active_intermediate_ob") or {}
     ob_str = f"{ob.get('timeframe', '')} {ob.get('direction', '')} [{ob.get('bottom')} – {ob.get('top')}]" if ob else "N/A"
     target_label = "PDH/PDL" if model == "INTRADAY" else "PWH/PWL"
+    alert_time = format_ist()
+    candle_line = f"Candle: <code>{html.escape(format_ist(candle_ts))}</code>\n" if candle_ts else ""
 
     return (
         f"{icon} <b>ICT/SMC SIGNAL — {html.escape(direction)}</b>\n"
+        f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
+        f"{candle_line}"
         f"Model: <code>{html.escape(model)}</code> | Symbol: <code>{html.escape(symbol)}</code>\n"
         f"Confidence: <code>{verdict.get('confidence', 0)}%</code>\n"
         f"Active OB Zone: <code>{html.escape(ob_str)}</code>\n"
@@ -279,7 +305,7 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
                 continue
 
             alert_key = f"{dedup_prefix}{direction}"
-            message = format_alert_message(mode, symbol, verdict, smc_json)
+            message = format_alert_message(mode, symbol, verdict, smc_json, candle_ts=candle_ts)
             ok, detail = send_telegram_message(message)
             if ok:
                 stats["alerts_sent"] += 1
@@ -288,13 +314,14 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
                     "model": mode,
                     "verdict": direction,
                     "candle_timestamp": candle_ts,
-                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                    "candle_timestamp_ist": format_ist(candle_ts),
+                    "sent_at": format_ist(),
                     "entry_price": verdict.get("entry_price"),
                     "stop_loss": verdict.get("stop_loss"),
                     "target_price": verdict.get("target_price"),
                 }
                 save_alert_history(history)
-                append_trade_journal(mode, symbol, verdict, notes=f"Candle {candle_ts}")
+                append_trade_journal(mode, symbol, verdict, notes=f"Candle {format_ist(candle_ts)}")
                 logger.info("[%s] %s: Telegram alert sent (%s).", mode, symbol, detail)
             else:
                 err_msg = f"[{mode}] {symbol} Telegram send failed: {detail}"

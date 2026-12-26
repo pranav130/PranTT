@@ -14,8 +14,11 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
+import pandas as pd
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -25,6 +28,37 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _to_ist_str(value: Any) -> Any:
+    """Convert ISO/UTC timestamp values to 'YYYY-MM-DD HH:MM:SS IST'."""
+    if value is None or value == "":
+        return value
+    try:
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    except Exception:
+        return value
+
+
+def _convert_timestamps_to_ist(obj: Any) -> Any:
+    """Recursively convert timestamp fields in a JSON-like structure to IST strings."""
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(v, str) and (
+                "timestamp" in k or k in ("analyzed_at", "mitigated_at", "next_funding_time")
+            ):
+                out[k] = _to_ist_str(v)
+            else:
+                out[k] = _convert_timestamps_to_ist(v)
+        return out
+    if isinstance(obj, list):
+        return [_convert_timestamps_to_ist(x) for x in obj]
+    return obj
 
 REQUIRED_VERDICT_KEYS = [
     "verdict",
@@ -77,12 +111,13 @@ Return ONLY a valid JSON object containing these exact keys:
 - `target_price`: number (`0.0` if WAIT)
 - `risk_reward`: number (`0.0` if WAIT)
 - `invalidation_rule`: string describing exact invalidation candle close / level
-- `reasoning`: concise institutional summary grounded strictly in the provided SMC JSON, flow data, and macro headlines
+- `reasoning`: concise institutional summary grounded strictly in the provided SMC JSON, flow data, and macro headlines. Whenever you mention a timestamp, format it in Indian Standard Time (`YYYY-MM-DD HH:MM:SS IST`).
 """
 
 COPILOT_SYSTEM_INSTRUCTION = """You are a grounded ICT/SMC Strategy Copilot for futures trading.
 Answer the trader's question in plain, direct English using ONLY the provided live SMC JSON, current verdict JSON, and market context.
 - Quote exact price levels (PWH/PWL, PDH/PDL, Order Blocks, FVGs, MSS levels, current price) from the data.
+- Whenever you reference any timestamp, use Indian Standard Time (`YYYY-MM-DD HH:MM:SS IST`).
 - Never fabricate levels or override the strict gatekeeper checklist.
 - If a setup is WAIT, explain clearly what exact price action or candle close would flip the missing step(s) to PASS.
 - Keep responses concise, structured, and practical.
@@ -187,12 +222,13 @@ def _compact_smc_for_prompt(smc_json: Dict[str, Any], mode: str) -> Dict[str, An
             "active_order_blocks": info.get("active_order_blocks", [])[:3],
         }
 
-    return {
+    compact = {
         "symbol": smc_json.get("symbol"),
         "mode": mode,
         "current_price": smc_json.get("current_price"),
         "data_source": smc_json.get("data_source"),
-        "analyzed_at": smc_json.get("analyzed_at"),
+        "analyzed_at": _to_ist_str(smc_json.get("analyzed_at") or datetime.now(timezone.utc)),
+        "timezone": "Asia/Kolkata (IST)",
         "dealing_range": smc_json.get("dealing_ranges", {}).get(
             "1d" if mode == "INTRADAY" else "1w", {}
         ),
@@ -207,6 +243,7 @@ def _compact_smc_for_prompt(smc_json: Dict[str, Any], mode: str) -> Dict[str, An
         "model_state": model_data,
         "timeframes": compact_tfs,
     }
+    return _convert_timestamps_to_ist(compact)
 
 
 def _wait_fallback(reason: str, model_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
