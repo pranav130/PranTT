@@ -15,6 +15,8 @@ __pycache__/
 alert_history.json
 trade_journal.csv
 *.log
+!xauusd_trades.db
+temp_setup.png
 
 # OS / Editor files
 .DS_Store

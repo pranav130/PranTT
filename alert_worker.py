@@ -239,6 +239,188 @@ def format_alert_message(
     )
 
 
+def send_telegram_photo(
+    image_path: Path | str,
+    caption: str,
+    parse_mode: str = "HTML",
+    max_retries: int = 3,
+    timeouts: Tuple[int, ...] = (15, 25, 35),
+    backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+) -> Tuple[bool, str]:
+    """
+    Send a PNG image with caption via Telegram Bot API `sendPhoto`, using the same
+    progressive timeout & exponential backoff retry logic as `send_telegram_message`.
+    """
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+    if not token or token == "your_telegram_bot_token_here":
+        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
+    if not chat_id or chat_id == "your_telegram_chat_id_here":
+        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
+
+    img_file = Path(image_path)
+    if not img_file.exists():
+        return False, f"Image file not found: {img_file}"
+
+    # Enforce Telegram's strict 1,024-character sendPhoto caption limit
+    safe_caption = caption if len(caption) <= 1024 else caption[:1021] + "..."
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    form_data = {
+        "chat_id": chat_id,
+        "caption": safe_caption,
+        "parse_mode": parse_mode,
+    }
+
+    last_error = "Unknown error"
+    for attempt in range(1, max_retries + 1):
+        timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
+        try:
+            with img_file.open("rb") as fh:
+                resp = requests.post(
+                    url,
+                    data=form_data,
+                    files={"photo": (img_file.name, fh, "image/png")},
+                    timeout=(timeout, timeout),
+                )
+            if resp.status_code == 200:
+                return True, f"Photo delivered (attempt {attempt}/{max_retries})."
+
+            if resp.status_code == 429 or resp.status_code >= 500:
+                retry_after = 0.0
+                try:
+                    retry_after = float(resp.json().get("parameters", {}).get("retry_after", 0))
+                except Exception:
+                    pass
+                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                if attempt < max_retries:
+                    wait = max(retry_after, backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)])
+                    logger.warning("Telegram sendPhoto transient error (%s). Retrying in %.1fs...", last_error, wait)
+                    time.sleep(wait)
+                    continue
+                return False, last_error
+
+            return False, f"HTTP {resp.status_code}: {resp.text[:240]}"
+
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < max_retries:
+                wait = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
+                logger.warning("Telegram sendPhoto attempt %d/%d failed (%s). Retrying in %.1fs...", attempt, max_retries, last_error, wait)
+                time.sleep(wait)
+                continue
+        except requests.exceptions.RequestException as exc:
+            return False, f"RequestException: {exc}"
+
+    return False, f"Failed after {max_retries} attempts: {last_error}"
+
+
+def generate_setup_chart(
+    symbol: str,
+    setup: str,
+    tier: str,
+    entry: float,
+    sl: float,
+    tp: float,
+    all_time_wr: float,
+    last_90d_wr: float,
+    output_path: Optional[Path | str] = None,
+) -> Optional[Path]:
+    """
+    Fetch the latest 100 15m Gold candles (OANDA XAU_USD if configured, else yfinance GC=F),
+    render a dark-mode #0b0f19 candlestick chart with Entry/SL/TP lines via mplfinance,
+    and save to `temp_setup.png` (150 DPI). Returns Path on success, None on failure.
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import mplfinance as mpf
+
+        oanda_key = os.getenv("OANDA_API_KEY", "").strip()
+        df = pd.DataFrame()
+        if oanda_key:
+            try:
+                df = data_fetcher.fetch_oanda_candles("XAU_USD", "15m", count=100)
+            except Exception as exc:
+                logger.warning("OANDA 15m fetch failed for chart (%s); falling back to GC=F.", exc)
+
+        if df is None or df.empty:
+            ticker = "GC=F" if "XAU" in symbol.upper() or "GOLD" in symbol.upper() else symbol
+            df = data_fetcher.fetch_yfinance_candles(ticker, "15m", limit=100)
+
+        if df is None or df.empty:
+            logger.warning("No candle data returned for chart (%s).", symbol)
+            return None
+
+        plot_df = df.iloc[-100:].copy()
+        if plot_df.index.tz is None:
+            plot_df.index = plot_df.index.tz_localize("UTC")
+        plot_df.index = plot_df.index.tz_convert(IST).tz_localize(None)
+        plot_df.columns = [c.capitalize() for c in plot_df.columns]
+        plot_df = plot_df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Open", "High", "Low", "Close"])
+        if plot_df.empty:
+            return None
+
+        mc = mpf.make_marketcolors(
+            up="#22c55e",
+            down="#ef4444",
+            edge="inherit",
+            wick="inherit",
+            volume="in",
+        )
+        style = mpf.make_mpf_style(
+            base_mpf_style="nightclouds",
+            marketcolors=mc,
+            facecolor="#0b0f19",
+            edgecolor="#1e293b",
+            figcolor="#0b0f19",
+            gridcolor="#1e293b",
+            gridstyle="--",
+            rc={
+                "axes.labelcolor": "#cbd5e1",
+                "xtick.color": "#94a3b8",
+                "ytick.color": "#94a3b8",
+                "text.color": "#f8fafc",
+            },
+        )
+
+        out_file = Path(output_path) if output_path else (PROJECT_DIR / "temp_setup.png")
+        title = (
+            f"{symbol} | {setup} [{tier}] | "
+            f"All-Time WR: {all_time_wr:.1f}% | 90d WR: {last_90d_wr:.1f}%"
+        )
+        hlines = dict(
+            hlines=[float(entry), float(sl), float(tp)],
+            colors=["#3b82f6", "#ef4444", "#22c55e"],
+            linestyle=["--", "-", "-"],
+            linewidths=[1.5, 1.5, 1.5],
+        )
+
+        fig, axes = mpf.plot(
+            plot_df,
+            type="candle",
+            style=style,
+            title=title,
+            hlines=hlines,
+            volume=False,
+            figsize=(12, 6.5),
+            returnfig=True,
+            datetime_format="%d %b %H:%M",
+            xrotation=20,
+        )
+        ax = axes[0]
+        ax.text(0.01, 0.96, f"Entry: {entry} (Blue --)   SL: {sl} (Red)   TP: {tp} (Green)",
+                transform=ax.transAxes, fontsize=9, color="#e2e8f0",
+                bbox=dict(facecolor="#111827", edgecolor="#334155", boxstyle="round,pad=0.3"))
+        fig.savefig(str(out_file), dpi=150, bbox_inches="tight", facecolor="#0b0f19")
+        plt.close(fig)
+        return out_file
+    except Exception as exc:
+        logger.warning("Chart generation failed for %s (%s): %s", symbol, setup, exc)
+        return None
+
+
 def send_webhook_alert(
     symbol: str,
     setup: str,
@@ -251,13 +433,22 @@ def send_webhook_alert(
     win_rate_summary: str,
     ai_note: str = "",
     session: str = "",
+    all_time_wr: float = 0.0,
+    last_90d_wr: float = 0.0,
+    has_history: bool = True,
 ) -> Tuple[bool, str]:
-    """Send a formatted Telegram alert for a TradingView webhook trade setup."""
+    """
+    Send a formatted Telegram alert for a TradingView webhook trade setup.
+    Automatically renders & sends a dark-mode candlestick chart PNG via `sendPhoto`
+    when (all_time_wr >= 60.0 or last_90d_wr >= 60.0) OR
+    (tier == "A+" and max(all_time_wr, last_90d_wr) >= 80.0).
+    Falls back cleanly to `sendMessage` if chart generation fails.
+    """
     direction = side.upper().strip()
     icon = "🟢" if direction == "LONG" else "🔴"
     alert_time = format_ist()
     session_line = f"Session: <code>{html.escape(session)}</code>\n" if session else ""
-    note_block = f"\n\n<i>{html.escape(ai_note[:400])}</i>" if ai_note else ""
+    note_block = f"\n\n<i>{html.escape(ai_note[:380])}</i>" if ai_note else ""
     msg = (
         f"{icon} <b>TRADINGVIEW WEBHOOK — {html.escape(direction)}</b>\n"
         f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
@@ -271,6 +462,36 @@ def send_webhook_alert(
         f"Win Rate: <code>{html.escape(win_rate_summary)}</code>"
         f"{note_block}"
     )
+
+    qualifies_photo = has_history and (
+        (all_time_wr >= 60.0 or last_90d_wr >= 60.0)
+        or (tier.strip().upper() == "A+" and max(all_time_wr, last_90d_wr) >= 80.0)
+    )
+
+    if qualifies_photo:
+        chart_path = generate_setup_chart(
+            symbol=symbol,
+            setup=setup,
+            tier=tier,
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            all_time_wr=all_time_wr,
+            last_90d_wr=last_90d_wr,
+            output_path=PROJECT_DIR / "temp_setup.png",
+        )
+        if chart_path is not None:
+            try:
+                ok, detail = send_telegram_photo(chart_path, caption=msg, parse_mode="HTML")
+                if ok:
+                    return True, detail
+                logger.warning("sendPhoto failed (%s); falling back to sendMessage.", detail)
+            finally:
+                try:
+                    chart_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
     return send_telegram_message(msg, parse_mode="HTML")
 
 
