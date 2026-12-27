@@ -5,7 +5,7 @@ Uses Gemini 3.5 Flash-Lite (`gemini-3.5-flash-lite`, configurable via `GEMINI_MO
 with a strict non-negotiable gatekeeper prompt so the AI never hallucinates or forces
 a trade outside your ICT/SMC playbook:
 - INTRADAY: 1D POI/Liquidity -> 1H Displacement & Active OB -> 10m/15m Displacement (+ optional MSS) -> Opposite 1D Liquidity/POI
-- SWING:    1W POI/Liquidity -> 4H Displacement & Active OB -> 15m Displacement (+ optional MSS) -> Opposite 4H or 1W Liquidity/POI
+- SWING:    1W POI/Liquidity -> 4H Displacement & Active OB -> 1H Displacement (+ optional MSS) -> Opposite 4H or 1W Liquidity/POI
 """
 
 from __future__ import annotations
@@ -89,7 +89,7 @@ You support two exact, non-negotiable strategy models:
 2. **SWING FUTURES MODEL** (`mode == "SWING"`):
    - Step 1 (HTF Bias): Must align with Weekly (`1W`) POI-to-POI or Weekly Liquidity cycle.
    - Step 2 (Intermediate POI): Must have confirmed `4H` displacement and price currently inside or rejecting from an active `4H` Order Block in the Weekly bias direction.
-   - Step 3 (LTF Trigger): Must confirm `15m` displacement (with optional MSS confirmation) out of the `4H` OB in the Weekly bias direction.
+   - Step 3 (Confirmation Trigger): Must confirm `1H` displacement (with optional `1H`/`15m` MSS confirmation) out of the `4H` OB in the Weekly bias direction. Do NOT accept `15m`-only displacement for Swing entries.
    - Step 4 (Target): Set Take-Profit to the nearest unmitigated opposite `4H` POI/Liquidity or Weekly Liquidity/POI (`PWH`/`PWL`).
 
 **STRICT GATEKEEPER RULE (NON-NEGOTIABLE):**
@@ -208,7 +208,7 @@ def _compact_smc_for_prompt(smc_json: Dict[str, Any], mode: str) -> Dict[str, An
     model_data = smc_json.get("models", {}).get(mode, {})
     liq = smc_json.get("liquidity", {})
     tfs = smc_json.get("timeframes", {})
-    relevant_tfs = ("1d", "1h", "15m", "10m") if mode == "INTRADAY" else ("1w", "4h", "15m")
+    relevant_tfs = ("1d", "1h", "15m", "10m") if mode == "INTRADAY" else ("1w", "4h", "1h")
 
     compact_tfs: Dict[str, Any] = {}
     for tf in relevant_tfs:
@@ -376,6 +376,54 @@ def ask_copilot(
     except Exception as exc:
         logger.error("Gemini ask_copilot failed: %s", exc)
         return f"Copilot error ({type(exc).__name__}): {exc}"
+
+
+def review_webhook_setup(
+    symbol: str,
+    setup: str,
+    tier: str,
+    side: str,
+    entry: float,
+    sl: float,
+    tp: float,
+    rr: float,
+    win_rate_summary: str,
+) -> str:
+    """
+    Generate a concise Gemini note for an incoming TradingView ICT/SMC webhook alert,
+    incorporating historical All-Time and Last 90-Day win rates.
+    """
+    prompt = (
+        f"A TradingView ICT/SMC webhook alert just fired at { _to_ist_str(datetime.now(timezone.utc)) }.\n"
+        f"- Symbol: {symbol}\n"
+        f"- Setup: {setup}\n"
+        f"- Tier: {tier}\n"
+        f"- Side: {side}\n"
+        f"- Entry: {entry}\n"
+        f"- Stop-Loss: {sl}\n"
+        f"- Take-Profit: {tp}\n"
+        f"- Risk-to-Reward: {rr:.2f}:1\n"
+        f"- Historical Performance: {win_rate_summary}\n\n"
+        "In 2 crisp sentences (plain text, no markdown bullets), evaluate the setup quality, "
+        "tier conviction, and what invalidates the trade."
+    )
+    try:
+        client = _get_client()
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are a concise, disciplined XAUUSD ICT/SMC trading risk manager. "
+                    "Never invent price levels outside the provided alert parameters."
+                ),
+                temperature=0.2,
+            ),
+        )
+        return (response.text or "").strip()
+    except Exception as exc:
+        logger.warning("Gemini review_webhook_setup skipped (%s): %s", type(exc).__name__, exc)
+        return f"Gemini note unavailable ({type(exc).__name__}). Follow strict SL/TP risk management."
 
 
 if __name__ == "__main__":

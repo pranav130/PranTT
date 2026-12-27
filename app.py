@@ -307,7 +307,7 @@ with c2:
         "Strategy Mode",
         [
             "Intraday Model (1D → 1H OB → 10m/15m)",
-            "Swing Model (1W → 4H OB → 15m)",
+            "Swing Model: 1W -> 4H OB -> 1H Displacement",
         ],
         horizontal=True,
     )
@@ -431,9 +431,9 @@ with tab_live:
             ltf_trigs = model_state.get("ltf_triggers", {})
             confirmed_tfs = [k for k, t in ltf_trigs.items() if t.get("prefilter_ready")]
             if confirmed_tfs:
-                s3 = f"PASS: LTF displacement confirmed on {', '.join(confirmed_tfs)}."
+                s3 = f"PASS: Confirmation displacement detected on {', '.join(confirmed_tfs)}."
             else:
-                s3 = f"PENDING: Waiting for {'10m/15m' if mode == 'INTRADAY' else '15m'} displacement out of OB."
+                s3 = f"PENDING: Waiting for {'10m/15m' if mode == 'INTRADAY' else '1H'} displacement out of OB."
 
             targets = model_state.get("target_liquidity", [])
             if targets:
@@ -445,7 +445,7 @@ with tab_live:
         for idx_step, (title, raw) in enumerate([
             ("Step 1 — HTF Bias", s1),
             (f"Step 2 — {'1H' if mode == 'INTRADAY' else '4H'} OB & Displacement", s2),
-            (f"Step 3 — {'10m/15m' if mode == 'INTRADAY' else '15m'} Trigger", s3),
+            (f"Step 3 — {'10m/15m' if mode == 'INTRADAY' else '1H Displacement'} Trigger", s3),
             ("Step 4 — Liquidity / POI Target", s4),
         ], start=1):
             st.markdown(

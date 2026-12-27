@@ -201,7 +201,7 @@ def test_telegram_connection() -> Tuple[bool, str]:
     msg = (
         "<b>✅ ICT/SMC Futures Intel — Telegram Connected</b>\n"
         f"Timestamp: <code>{html.escape(now_str)}</code>\n"
-        "Models Active: <code>INTRADAY (1D→1H→10m/15m)</code> &amp; <code>SWING (1W→4H→15m)</code>\n"
+        "Models Active: <code>INTRADAY (1D→1H→10m/15m)</code> &amp; <code>SWING (1W→4H→1H)</code>\n"
         "Quota Mode: Pure-Python SMC pre-filter enabled."
     )
     return send_telegram_message(msg, parse_mode="HTML")
@@ -237,6 +237,66 @@ def format_alert_message(
         f"Invalidation: {html.escape(str(verdict.get('invalidation_rule', 'N/A')))}\n\n"
         f"<i>{html.escape(str(verdict.get('reasoning', ''))[:400])}</i>"
     )
+
+
+def send_webhook_alert(
+    symbol: str,
+    setup: str,
+    tier: str,
+    side: str,
+    entry: float,
+    sl: float,
+    tp: float,
+    rr: float,
+    win_rate_summary: str,
+    ai_note: str = "",
+    session: str = "",
+) -> Tuple[bool, str]:
+    """Send a formatted Telegram alert for a TradingView webhook trade setup."""
+    direction = side.upper().strip()
+    icon = "🟢" if direction == "LONG" else "🔴"
+    alert_time = format_ist()
+    session_line = f"Session: <code>{html.escape(session)}</code>\n" if session else ""
+    note_block = f"\n\n<i>{html.escape(ai_note[:400])}</i>" if ai_note else ""
+    msg = (
+        f"{icon} <b>TRADINGVIEW WEBHOOK — {html.escape(direction)}</b>\n"
+        f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
+        f"{session_line}"
+        f"Symbol: <code>{html.escape(symbol)}</code> | Tier: <code>{html.escape(tier)}</code>\n"
+        f"Setup: <code>{html.escape(setup)}</code>\n"
+        f"Entry: <code>{entry}</code>\n"
+        f"Stop-Loss: <code>{sl}</code>\n"
+        f"Take-Profit: <code>{tp}</code>\n"
+        f"R:R: <code>{rr:.2f}:1</code>\n"
+        f"Win Rate: <code>{html.escape(win_rate_summary)}</code>"
+        f"{note_block}"
+    )
+    return send_telegram_message(msg, parse_mode="HTML")
+
+
+def send_webhook_close_alert(
+    symbol: str,
+    setup: str,
+    side: str,
+    status: str,
+    entry: float,
+    sl: float,
+    tp: float,
+    rr: float,
+    win_rate_summary: str,
+) -> Tuple[bool, str]:
+    """Send a concise Telegram notification when an OPEN webhook trade hits TP or SL."""
+    icon = "✅" if status == "WIN" else "❌"
+    alert_time = format_ist()
+    msg = (
+        f"{icon} <b>TRADE CLOSED — {html.escape(status)}</b>\n"
+        f"Closed Time: <code>{html.escape(alert_time)}</code>\n"
+        f"Symbol: <code>{html.escape(symbol)}</code> | Side: <code>{html.escape(side)}</code>\n"
+        f"Setup: <code>{html.escape(setup)}</code>\n"
+        f"Entry: <code>{entry}</code> | SL: <code>{sl}</code> | TP: <code>{tp}</code> | R:R: <code>{rr:.2f}:1</code>\n"
+        f"Updated Win Rate: <code>{html.escape(win_rate_summary)}</code>"
+    )
+    return send_telegram_message(msg, parse_mode="HTML")
 
 
 # ------------------------------------------------------------------------------

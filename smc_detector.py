@@ -1043,12 +1043,12 @@ def analyze_all_timeframes(
         and (intraday_ltf_10m["prefilter_ready"] or intraday_ltf_15m["prefilter_ready"])
     )
 
-    # --- Model B: SWING (1W -> 4H OB -> 15m) ---
+    # --- Model B: SWING (1W -> 4H OB -> 1H Displacement) ---
     swing_bias, swing_bias_reason = _infer_htf_bias(
         "1w", liquidity, tf_obs_all.get("1w", []), dealing_ranges["1w"]
     )
     swing_ob = _select_intermediate_ob(tf_obs_all.get("4h", []), swing_bias)
-    swing_ltf_15m = detect_ltf_trigger(timeframes.get("15m", pd.DataFrame()), "15m", swing_ob)
+    swing_ltf_1h = detect_ltf_trigger(timeframes.get("1h", pd.DataFrame()), "1h", swing_ob)
     swing_dir = swing_ob["direction"] if swing_ob else (
         swing_bias if swing_bias in ("BULLISH", "BEARISH") else None
     )
@@ -1057,7 +1057,7 @@ def analyze_all_timeframes(
         swing_ob is not None
         and swing_ob["status"] == "ACTIVE"
         and (swing_ob["is_price_inside_ob"] or swing_ob["recently_tapped"])
-        and swing_ltf_15m["prefilter_ready"]
+        and swing_ltf_1h["prefilter_ready"]
     )
 
     return {
@@ -1090,7 +1090,7 @@ def analyze_all_timeframes(
                 "prefilter_pass": intraday_prefilter,
             },
             "SWING": {
-                "sequence": "1W -> 4H OB -> 15m",
+                "sequence": "1W -> 4H OB -> 1H Displacement",
                 "htf_bias": swing_bias,
                 "htf_bias_reason": swing_bias_reason,
                 "dealing_range_zone": dealing_ranges["1w"].get("zone"),
@@ -1101,7 +1101,7 @@ def analyze_all_timeframes(
                     "recently_tapped": bool(swing_ob["recently_tapped"]) if swing_ob else False,
                 },
                 "ltf_triggers": {
-                    "15m": swing_ltf_15m,
+                    "1h": swing_ltf_1h,
                 },
                 "target_liquidity": swing_targets,
                 "prefilter_pass": swing_prefilter,
