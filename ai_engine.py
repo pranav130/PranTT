@@ -347,6 +347,7 @@ def ask_copilot(
     verdict_json: Optional[Dict[str, Any]] = None,
     mode: str = "INTRADAY",
     chat_history: Optional[List[Dict[str, str]]] = None,
+    user_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Interrogate any live setup in plain English grounded strictly in SMC + verdict JSON."""
     q = (question or "").strip()
@@ -374,9 +375,17 @@ def ask_copilot(
         else ""
     )
 
+    user_block = ""
+    if user_context:
+        user_block = (
+            f"### Logged-In Trader Personal Context (Isolated Multi-Tenant View):\n"
+            f"```json\n{json.dumps(user_context, indent=2)}\n```\n\n"
+        )
+
     compact_smc = _compact_smc_for_prompt(smc_json, norm_mode)
     prompt = (
         f"### Active Mode: {norm_mode} | Symbol: {smc_json.get('symbol')}\n"
+        f"{user_block}"
         f"### Live SMC Structure (JSON):\n```json\n{json.dumps(compact_smc, indent=2)}\n```\n\n"
         f"### Latest AI Verdict (JSON):\n```json\n{json.dumps(verdict_json or {}, indent=2)}\n```\n\n"
         f"{history_block}"
@@ -456,21 +465,26 @@ def review_webhook_setup(
         return f"Gemini note unavailable ({type(exc).__name__}). Follow strict SL/TP risk management."
 
 
-def generate_weekly_leak_review(trades: List[Dict[str, Any]]) -> str:
+def generate_weekly_leak_review(
+    trades: List[Dict[str, Any]],
+    user_name: Optional[str] = None,
+) -> str:
     """
     Analyze the past 7 days of Rule-Broken (FOMO_CHASE, EARLY_EXIT, MOVED_SL)
     and EMOTIONAL_SKIP trades using Gemini 3.5 Flash-Lite to diagnose the trader's
     #1 recurring psychological leak and next week's concrete corrective rule.
     """
+    who = f" for {user_name}" if user_name else ""
     if not trades:
         return (
-            "Zero Rule-Broken or Emotional Skip trades logged in the last 7 days. "
+            f"Zero Rule-Broken or Emotional Skip trades logged in the last 7 days{who}. "
             "Maintain execution discipline next week and keep auditing every closed trade via /log."
         )
 
     compact_trades = [
         {
             "id": t.get("id"),
+            "signal_id": t.get("signal_id"),
             "timestamp_ist": _to_ist_str(t.get("timestamp")),
             "symbol": t.get("symbol"),
             "setup": t.get("setup"),
@@ -485,7 +499,7 @@ def generate_weekly_leak_review(trades: List[Dict[str, Any]]) -> str:
     ]
 
     prompt = (
-        f"Review these {len(compact_trades)} Rule-Broken / Emotional Skip XAUUSD ICT/SMC trades "
+        f"Review these {len(compact_trades)} Rule-Broken / Emotional Skip XAUUSD ICT/SMC trades{who} "
         f"from the past 7 days (as of {_to_ist_str(datetime.now(timezone.utc))}):\n"
         f"```json\n{json.dumps(compact_trades, indent=2)}\n```\n\n"
         "Respond concisely in plain text with:\n"

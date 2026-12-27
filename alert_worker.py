@@ -147,6 +147,63 @@ def _parse_telegram_chat_ids() -> List[str]:
     return [cid.strip() for cid in raw.split(",") if cid.strip() and cid.strip() != "your_telegram_chat_id_here"]
 
 
+def load_user_directory() -> List[Dict[str, str]]:
+    """
+    Load the registered multi-tenant user directory from `USER_DIRECTORY` env/secret
+    (JSON dict: {"123456789": {"name": "Pranav", "pin": "1234"}, ...}).
+    Falls back cleanly to the comma-separated `TELEGRAM_CHAT_ID` list.
+    """
+    raw_dir = _get_env_or_st_secret("USER_DIRECTORY")
+    default_pin = _get_env_or_st_secret("ADMIN_PIN") or "1234"
+    users: List[Dict[str, str]] = []
+
+    if raw_dir:
+        try:
+            parsed = json.loads(raw_dir)
+            if isinstance(parsed, dict):
+                for uid, meta in parsed.items():
+                    uid_str = str(uid).strip()
+                    if not uid_str:
+                        continue
+                    if isinstance(meta, dict):
+                        name = str(meta.get("name") or f"User {uid_str[-4:]}").strip()
+                        pin = str(meta.get("pin") or default_pin).strip()
+                    else:
+                        name = str(meta).strip() or f"User {uid_str[-4:]}"
+                        pin = default_pin
+                    users.append({"user_id": uid_str, "user_name": name, "pin": pin})
+            elif isinstance(parsed, list):
+                for idx, entry in enumerate(parsed, start=1):
+                    if isinstance(entry, dict) and entry.get("user_id"):
+                        uid_str = str(entry["user_id"]).strip()
+                        users.append({
+                            "user_id": uid_str,
+                            "user_name": str(entry.get("name") or f"Trader {idx}").strip(),
+                            "pin": str(entry.get("pin") or default_pin).strip(),
+                        })
+        except Exception as exc:
+            logger.warning("Failed to parse USER_DIRECTORY JSON (%s); falling back to TELEGRAM_CHAT_ID.", exc)
+
+    if not users:
+        for idx, cid in enumerate(_parse_telegram_chat_ids(), start=1):
+            users.append({
+                "user_id": cid,
+                "user_name": "Pranav" if idx == 1 else f"Trader {idx}",
+                "pin": default_pin if idx == 1 else cid[-4:].zfill(4),
+            })
+
+    return users
+
+
+def get_primary_user_id() -> str:
+    """Return the primary (first) registered Telegram Chat ID for historical migration."""
+    chat_ids = _parse_telegram_chat_ids()
+    if chat_ids:
+        return chat_ids[0]
+    users = load_user_directory()
+    return users[0]["user_id"] if users else "default"
+
+
 def _telegram_error_description(resp: requests.Response) -> str:
     """Extract Telegram Bot API `description` field for clear diagnostics."""
     try:
@@ -311,17 +368,19 @@ def build_discipline_keyboard(trade_id: int) -> Dict[str, Any]:
 
 
 def build_trade_picker_keyboard(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Inline keyboard listing recent OPEN or UNAUDITED trades for `/log`."""
+    """Inline keyboard listing recent UNLOGGED / OPEN / UNAUDITED trades for `/log`."""
     rows: List[List[Dict[str, str]]] = []
     for t in trades:
-        tid = int(t["id"])
+        tid = int(t.get("signal_id") if t.get("signal_id") is not None else t["id"])
         side = str(t.get("side") or "").upper()
         status = str(t.get("status") or "").upper()
+        exec_st = str(t.get("execution_status") or "").upper()
+        badge = "UNLOGGED" if exec_st == "UNLOGGED" else status
         setup = str(t.get("setup") or "")
         short_setup = setup if len(setup) <= 22 else setup[:21] + "…"
         rows.append([
             {
-                "text": f"#{tid} {side} {short_setup} [{status}]",
+                "text": f"#{tid} {side} {short_setup} [{badge}]",
                 "callback_data": f"pick:{tid}",
             }
         ])
@@ -460,12 +519,15 @@ def _send_single_telegram_photo(
     max_retries: int,
     timeouts: Tuple[int, ...],
     backoff_seconds: Tuple[float, ...],
+    reply_markup: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
-    form_data = {
+    form_data: Dict[str, Any] = {
         "chat_id": chat_id,
         "caption": safe_caption,
         "parse_mode": parse_mode,
     }
+    if reply_markup is not None:
+        form_data["reply_markup"] = json.dumps(reply_markup)
     last_error = "Unknown error"
     for attempt in range(1, max_retries + 1):
         timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
@@ -524,13 +586,19 @@ def send_telegram_photo(
     max_retries: int = 3,
     timeouts: Tuple[int, ...] = (15, 25, 35),
     backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+    reply_markup: Optional[Dict[str, Any]] = None,
+    target_chat_ids: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """
     Send a PNG image with caption via Telegram Bot API `sendPhoto` to one or more
     comma-separated Chat IDs in TELEGRAM_CHAT_ID independently.
     """
     token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
-    chat_ids = _parse_telegram_chat_ids()
+    chat_ids = (
+        [str(cid).strip() for cid in target_chat_ids if str(cid).strip()]
+        if target_chat_ids is not None
+        else _parse_telegram_chat_ids()
+    )
 
     if not token or token == "your_telegram_bot_token_here":
         return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
@@ -547,7 +615,15 @@ def send_telegram_photo(
     details: List[str] = []
     for cid in chat_ids:
         ok, detail = _send_single_telegram_photo(
-            url, cid, img_file, safe_caption, parse_mode, max_retries, timeouts, backoff_seconds
+            url,
+            cid,
+            img_file,
+            safe_caption,
+            parse_mode,
+            max_retries,
+            timeouts,
+            backoff_seconds,
+            reply_markup=reply_markup,
         )
         if ok:
             delivered += 1
@@ -678,6 +754,8 @@ def send_webhook_alert(
     last_90d_wr: float = 0.0,
     has_history: bool = True,
     news_warning: Optional[Dict[str, Any]] = None,
+    signal_id: Optional[int] = None,
+    target_chat_ids: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """
     Send a formatted Telegram alert for a TradingView webhook trade setup.
@@ -697,6 +775,11 @@ def send_webhook_alert(
         else ""
     )
     note_block = f"\n\n<i>{html.escape(ai_note[:380])}</i>" if ai_note else ""
+    tap_prompt = (
+        f"\n\n<b>Tap 1 — Log Your Outcome for Signal #{signal_id}:</b>"
+        if signal_id is not None
+        else ""
+    )
     msg = (
         f"{icon} <b>TRADINGVIEW WEBHOOK — {html.escape(direction)}</b>\n"
         f"{news_line}"
@@ -710,8 +793,10 @@ def send_webhook_alert(
         f"R:R: <code>{rr:.2f}:1</code>\n"
         f"Win Rate: <code>{html.escape(win_rate_summary)}</code>"
         f"{note_block}"
+        f"{tap_prompt}"
     )
 
+    markup = build_outcome_keyboard(int(signal_id)) if signal_id is not None else None
     qualifies_photo = has_history and (
         (all_time_wr >= 60.0 or last_90d_wr >= 60.0)
         or (tier.strip().upper() == "A+" and max(all_time_wr, last_90d_wr) >= 80.0)
@@ -731,7 +816,13 @@ def send_webhook_alert(
         )
         if chart_path is not None:
             try:
-                ok, detail = send_telegram_photo(chart_path, caption=msg, parse_mode="HTML")
+                ok, detail = send_telegram_photo(
+                    chart_path,
+                    caption=msg,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    target_chat_ids=target_chat_ids,
+                )
                 if ok:
                     return True, detail
                 logger.warning("sendPhoto failed (%s); falling back to sendMessage.", detail)
@@ -741,7 +832,12 @@ def send_webhook_alert(
                 except Exception:
                     pass
 
-    return send_telegram_message(msg, parse_mode="HTML")
+    return send_telegram_message(
+        msg,
+        parse_mode="HTML",
+        reply_markup=markup,
+        target_chat_ids=target_chat_ids,
+    )
 
 
 def send_webhook_close_alert(
@@ -794,76 +890,135 @@ def run_weekly_audit(
     notify: bool = True,
 ) -> Dict[str, Any]:
     """
-    Query all Rule-Broken and EMOTIONAL_SKIP trades from the last 7 days,
-    run Gemini 3.5 Flash-Lite (`ai_engine.generate_weekly_leak_review`) to diagnose
-    the #1 recurring psychological leak and next week's corrective rule,
-    and optionally send the report to Telegram.
+    Personalized multi-tenant Sunday Weekly AI Leak Review.
+    Loops over every registered user_id, queries ONLY that user's Rule-Broken
+    (FOMO_CHASE, EARLY_EXIT, MOVED_SL) and EMOTIONAL_SKIP rows from `user_trades`
+    in the last 7 days, generates a personalized Gemini leak review, and sends
+    each report privately to that specific `user_id` only.
     """
     target_db = Path(db_path) if db_path else (PROJECT_DIR / "xauusd_trades.db")
     if not target_db.exists():
         return {
             "status": "error",
             "error": f"Database not found: {target_db}",
+            "total_users": 0,
+            "total_flagged": 0,
             "flagged_count": 0,
-            "telegram_sent": False,
+            "users": {},
         }
 
     conn = sqlite3.connect(str(target_db))
     conn.row_factory = sqlite3.Row
     try:
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
-        if "discipline_tag" not in cols:
-            conn.execute("ALTER TABLE trades ADD COLUMN discipline_tag TEXT DEFAULT 'UNAUDITED'")
-        if "execution_status" not in cols:
-            conn.execute("ALTER TABLE trades ADD COLUMN execution_status TEXT DEFAULT 'EXECUTED'")
-        if "actual_r" not in cols:
-            conn.execute("ALTER TABLE trades ADD COLUMN actual_r REAL")
-        conn.commit()
+        tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "user_profiles" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_profiles (
+                    user_id TEXT PRIMARY KEY,
+                    user_name TEXT,
+                    pin TEXT
+                )
+                """
+            )
+        if "user_trades" not in tables:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_trades (
+                    id INTEGER PRIMARY KEY,
+                    signal_id INTEGER,
+                    user_id TEXT,
+                    user_name TEXT,
+                    timestamp TEXT,
+                    symbol TEXT,
+                    setup TEXT,
+                    tier TEXT,
+                    side TEXT,
+                    entry REAL,
+                    sl REAL,
+                    tp REAL,
+                    rr REAL,
+                    status TEXT,
+                    execution_status TEXT DEFAULT 'UNLOGGED',
+                    discipline_tag TEXT DEFAULT 'UNAUDITED',
+                    actual_r REAL,
+                    UNIQUE(signal_id, user_id)
+                )
+                """
+            )
 
-        rows = conn.execute(
-            """
-            SELECT * FROM trades
-            WHERE discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL', 'EMOTIONAL_SKIP')
-              AND datetime(timestamp) >= datetime('now', '-7 days')
-            ORDER BY datetime(timestamp) DESC, id DESC
-            """
-        ).fetchall()
-        flagged = [dict(r) for r in rows]
+        dir_map: Dict[str, str] = {}
+        for u in load_user_directory():
+            dir_map[u["user_id"]] = u["user_name"]
+        for row in conn.execute("SELECT user_id, user_name FROM user_profiles").fetchall():
+            uid = str(row["user_id"]).strip()
+            if uid and uid not in dir_map:
+                dir_map[uid] = str(row["user_name"] or f"User {uid[-4:]}")
+
+        user_ids = list(dir_map.keys())
+        now_ist = format_ist()
+        per_user_results: Dict[str, Dict[str, Any]] = {}
+        total_flagged = 0
+
+        for uid in user_ids:
+            uname = dir_map[uid]
+            rows = conn.execute(
+                """
+                SELECT * FROM user_trades
+                WHERE user_id = ?
+                  AND discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL', 'EMOTIONAL_SKIP')
+                  AND datetime(timestamp) >= datetime('now', '-7 days')
+                ORDER BY datetime(timestamp) DESC, id DESC
+                """,
+                (uid,),
+            ).fetchall()
+            flagged = [dict(r) for r in rows]
+            total_flagged += len(flagged)
+
+            tag_counts: Dict[str, int] = {tag: 0 for tag in LEAK_AUDIT_TAGS}
+            for t in flagged:
+                tag = str(t.get("discipline_tag") or "").upper()
+                if tag in tag_counts:
+                    tag_counts[tag] += 1
+
+            ai_review = ai_engine.generate_weekly_leak_review(flagged, user_name=uname)
+            breakdown_lines = " | ".join(f"{k}: {v}" for k, v in tag_counts.items())
+            msg = (
+                f"<b>🧠 WEEKLY AI DISCIPLINE &amp; LEAK REVIEW — {html.escape(uname)}</b>\n"
+                f"Report Time: <code>{html.escape(now_ist)}</code>\n"
+                f"Window: <code>Last 7 Days</code> | Flagged Trades: <code>{len(flagged)}</code>\n"
+                f"Breakdown: <code>{html.escape(breakdown_lines)}</code>\n\n"
+                f"{html.escape(ai_review[:3200])}"
+            )
+
+            telegram_sent = False
+            telegram_detail = "Skipped (notify=false)"
+            if notify:
+                telegram_sent, telegram_detail = send_telegram_message(
+                    msg, parse_mode="HTML", target_chat_ids=[uid]
+                )
+
+            per_user_results[uid] = {
+                "user_id": uid,
+                "user_name": uname,
+                "flagged_count": len(flagged),
+                "tag_counts": tag_counts,
+                "flagged_trades": flagged,
+                "ai_review": ai_review,
+                "telegram_sent": telegram_sent,
+                "telegram_detail": telegram_detail,
+            }
     finally:
         conn.close()
-
-    ai_review = ai_engine.generate_weekly_leak_review(flagged)
-    tag_counts: Dict[str, int] = {tag: 0 for tag in LEAK_AUDIT_TAGS}
-    for t in flagged:
-        tag = str(t.get("discipline_tag") or "").upper()
-        if tag in tag_counts:
-            tag_counts[tag] += 1
-
-    now_ist = format_ist()
-    breakdown_lines = " | ".join(f"{k}: {v}" for k, v in tag_counts.items())
-    msg = (
-        "<b>🧠 WEEKLY AI DISCIPLINE &amp; LEAK REVIEW</b>\n"
-        f"Report Time: <code>{html.escape(now_ist)}</code>\n"
-        f"Window: <code>Last 7 Days</code> | Flagged Trades: <code>{len(flagged)}</code>\n"
-        f"Breakdown: <code>{html.escape(breakdown_lines)}</code>\n\n"
-        f"{html.escape(ai_review[:3200])}"
-    )
-
-    telegram_sent = False
-    telegram_detail = "Skipped (notify=false)"
-    if notify:
-        telegram_sent, telegram_detail = send_telegram_message(msg, parse_mode="HTML")
 
     return {
         "status": "ok",
         "db_path": str(target_db),
         "generated_at_ist": now_ist,
-        "flagged_count": len(flagged),
-        "tag_counts": tag_counts,
-        "flagged_trades": flagged,
-        "ai_review": ai_review,
-        "telegram_sent": telegram_sent,
-        "telegram_detail": telegram_detail,
+        "total_users": len(per_user_results),
+        "total_flagged": total_flagged,
+        "flagged_count": total_flagged,
+        "users": per_user_results,
     }
 
 

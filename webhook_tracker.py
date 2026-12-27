@@ -142,7 +142,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
             )
             """
         )
-        # Safe additive migrations preserving all existing historical rows
+        # Safe additive migrations on master `trades` preserving all existing historical rows
         existing_cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(trades)").fetchall()
@@ -156,6 +156,80 @@ def init_db(db_path: Path = DB_PATH) -> None:
             if col_name not in existing_cols:
                 conn.execute(ddl)
                 logger.info("Migrated trades table: added column '%s'", col_name)
+
+        # Multi-tenant user profiles table
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                user_id TEXT PRIMARY KEY,
+                user_name TEXT,
+                pin TEXT
+            )
+            """
+        )
+        directory = alert_worker.load_user_directory()
+        for u in directory:
+            conn.execute(
+                """
+                INSERT INTO user_profiles (user_id, user_name, pin)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    pin = excluded.pin
+                """,
+                (u["user_id"], u["user_name"], u["pin"]),
+            )
+
+        # Multi-tenant isolated per-user trades table
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_trades (
+                id INTEGER PRIMARY KEY,
+                signal_id INTEGER,
+                user_id TEXT,
+                user_name TEXT,
+                timestamp TEXT,
+                symbol TEXT,
+                setup TEXT,
+                tier TEXT,
+                side TEXT,
+                entry REAL,
+                sl REAL,
+                tp REAL,
+                rr REAL,
+                status TEXT,
+                execution_status TEXT DEFAULT 'UNLOGGED',
+                discipline_tag TEXT DEFAULT 'UNAUDITED',
+                actual_r REAL,
+                UNIQUE(signal_id, user_id)
+            )
+            """
+        )
+
+        # Migrate historical rows from `trades` into `user_trades` ONLY for primary TELEGRAM_CHAT_ID
+        primary_uid = alert_worker.get_primary_user_id()
+        if primary_uid and primary_uid != "default":
+            name_row = conn.execute(
+                "SELECT user_name FROM user_profiles WHERE user_id = ?",
+                (primary_uid,),
+            ).fetchone()
+            primary_name = str(name_row["user_name"]) if name_row else "Pranav"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO user_trades (
+                    signal_id, user_id, user_name, timestamp, symbol, setup, tier,
+                    side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r
+                )
+                SELECT
+                    id, ?, ?, timestamp, symbol, setup, tier,
+                    side, entry, sl, tp, rr, status,
+                    COALESCE(execution_status, 'EXECUTED'),
+                    COALESCE(discipline_tag, 'UNAUDITED'),
+                    actual_r
+                FROM trades
+                """,
+                (primary_uid, primary_name),
+            )
 
 
 def _calc_win_rate_bucket(wins: int, losses: int) -> Dict[str, Any]:
@@ -365,6 +439,121 @@ def get_overall_and_discipline_stats(conn: sqlite3.Connection) -> Dict[str, Any]
     }
 
 
+def get_user_name(conn: sqlite3.Connection, user_id: str) -> str:
+    row = conn.execute(
+        "SELECT user_name FROM user_profiles WHERE user_id = ?",
+        (str(user_id),),
+    ).fetchone()
+    if row and row["user_name"]:
+        return str(row["user_name"])
+    return f"User {str(user_id)[-4:]}"
+
+
+def ensure_user_trade_row(
+    conn: sqlite3.Connection,
+    signal_id: int,
+    user_id: str,
+) -> Optional[sqlite3.Row]:
+    """Fetch a user's isolated `user_trades` row for `signal_id`, creating it from master `trades` if missing."""
+    uid = str(user_id)
+    row = conn.execute(
+        "SELECT * FROM user_trades WHERE signal_id = ? AND user_id = ?",
+        (signal_id, uid),
+    ).fetchone()
+    if row is not None:
+        return row
+
+    master = conn.execute("SELECT * FROM trades WHERE id = ?", (signal_id,)).fetchone()
+    if master is None:
+        return None
+
+    uname = get_user_name(conn, uid)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_trades (
+            signal_id, user_id, user_name, timestamp, symbol, setup, tier,
+            side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL)
+        """,
+        (
+            signal_id, uid, uname, master["timestamp"], master["symbol"],
+            master["setup"], master["tier"], master["side"], master["entry"],
+            master["sl"], master["tp"], master["rr"],
+        ),
+    )
+    return conn.execute(
+        "SELECT * FROM user_trades WHERE signal_id = ? AND user_id = ?",
+        (signal_id, uid),
+    ).fetchone()
+
+
+def get_user_stats(conn: sqlite3.Connection, user_id: str) -> Dict[str, Any]:
+    """Compute strictly isolated performance & discipline stats for a single `user_id`."""
+    uid = str(user_id)
+    uname = get_user_name(conn, uid)
+    all_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM user_trades
+        WHERE user_id = ? AND status IN ('WIN', 'LOSS', 'BE')
+        """,
+        (uid,),
+    ).fetchall()
+    d90_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM user_trades
+        WHERE user_id = ?
+          AND status IN ('WIN', 'LOSS', 'BE')
+          AND datetime(timestamp) >= datetime('now', '-90 days')
+        """,
+        (uid,),
+    ).fetchall()
+    followed_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM user_trades
+        WHERE user_id = ?
+          AND discipline_tag = 'RULE_FOLLOWED'
+          AND status IN ('WIN', 'LOSS', 'BE')
+        """,
+        (uid,),
+    ).fetchall()
+    broken_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM user_trades
+        WHERE user_id = ?
+          AND discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL')
+          AND status IN ('WIN', 'LOSS', 'BE')
+        """,
+        (uid,),
+    ).fetchall()
+    skip_row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ? AND discipline_tag = 'EMOTIONAL_SKIP'",
+        (uid,),
+    ).fetchone()
+    total_cnt = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ?",
+        (uid,),
+    ).fetchone()["cnt"]
+    open_cnt = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ? AND (status = 'OPEN' OR execution_status = 'UNLOGGED')",
+        (uid,),
+    ).fetchone()["cnt"]
+
+    return {
+        "user_id": uid,
+        "user_name": uname,
+        "total_trades": int(total_cnt),
+        "open_trades": int(open_cnt),
+        "all_time": _bucket_from_rows(all_rows),
+        "last_90d": _bucket_from_rows(d90_rows),
+        "discipline": {
+            "rule_followed": _bucket_from_rows(followed_rows),
+            "rule_broken": _bucket_from_rows(broken_rows),
+            "emotional_skips": int(skip_row["cnt"] or 0),
+        },
+    }
+
+
 def format_stats_telegram_message(stats_data: Dict[str, Any]) -> str:
     """Format dual win-rate & discipline breakdown for Telegram `/stats` replies."""
     at = stats_data["all_time"]
@@ -373,6 +562,7 @@ def format_stats_telegram_message(stats_data: Dict[str, Any]) -> str:
     rf = disc["rule_followed"]
     rb = disc["rule_broken"]
     skips = disc["emotional_skips"]
+    who = f" — {html.escape(str(stats_data['user_name']))}" if stats_data.get("user_name") else ""
 
     def _fmt(b: Dict[str, Any]) -> str:
         if b["total"] == 0 and b.get("be", 0) == 0:
@@ -381,9 +571,9 @@ def format_stats_telegram_message(stats_data: Dict[str, Any]) -> str:
         return f"{b['win_rate_pct']:.1f}% ({b['wins']}W/{b['losses']}L/{b.get('be', 0)}BE) | Net R: {sign}{b['net_r']:.2f}R"
 
     return (
-        "<b>📊 XAUUSD PERFORMANCE &amp; DISCIPLINE STATS</b>\n"
+        f"<b>📊 XAUUSD PERFORMANCE &amp; DISCIPLINE STATS{who}</b>\n"
         f"Updated: <code>{html.escape(alert_worker.format_ist())}</code>\n"
-        f"Total Trades: <code>{stats_data['total_trades']}</code> | Open: <code>{stats_data['open_trades']}</code>\n\n"
+        f"Total Trades: <code>{stats_data['total_trades']}</code> | Open/Unlogged: <code>{stats_data['open_trades']}</code>\n\n"
         "<b>Performance Windows</b>\n"
         f"• All-Time: <code>{html.escape(_fmt(at))}</code>\n"
         f"• Last 90d: <code>{html.escape(_fmt(d90))}</code>\n\n"
@@ -418,35 +608,48 @@ def register_telegram_webhook(
     return {"ok": ok, "webhook_url": webhook_url, "detail": detail}
 
 
-def _handle_log_command(chat_id: str | int, db_path: Path = DB_PATH) -> Dict[str, Any]:
+def _handle_log_command(
+    chat_id: str | int,
+    db_path: Path = DB_PATH,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    uid = str(user_id if user_id is not None else chat_id)
     with get_db(db_path) as conn:
+        uname = get_user_name(conn, uid)
         rows = conn.execute(
             """
-            SELECT id, timestamp, symbol, setup, side, status, execution_status, discipline_tag, rr
-            FROM trades
-            WHERE status = 'OPEN'
-               OR discipline_tag = 'UNAUDITED'
-               OR discipline_tag IS NULL
-            ORDER BY id DESC
+            SELECT id, signal_id, timestamp, symbol, setup, side, status, execution_status, discipline_tag, rr
+            FROM user_trades
+            WHERE user_id = ?
+              AND (
+                    execution_status = 'UNLOGGED'
+                 OR status = 'OPEN'
+                 OR discipline_tag = 'UNAUDITED'
+                 OR discipline_tag IS NULL
+              )
+            ORDER BY COALESCE(signal_id, id) DESC, id DESC
             LIMIT 5
-            """
+            """,
+            (uid,),
         ).fetchall()
         trades = [dict(r) for r in rows]
 
     if not trades:
-        msg = "✅ All trades are audited and closed. Nothing pending in <code>/log</code>."
+        msg = f"✅ {html.escape(uname)}, all your trades are audited and closed. Nothing pending in <code>/log</code>."
         ok, detail = alert_worker.send_telegram_message(
             msg, parse_mode="HTML", target_chat_ids=[str(chat_id)]
         )
-        return {"action": "log", "count": 0, "telegram_sent": ok, "detail": detail}
+        return {"action": "log", "user_id": uid, "count": 0, "telegram_sent": ok, "detail": detail}
 
-    lines = ["<b>📝 Select a Trade to Log / Audit (Last 5 OPEN or UNAUDITED):</b>"]
+    lines = [f"<b>📝 {html.escape(uname)} — Select a Trade to Log / Audit (Last 5):</b>"]
     for t in trades:
+        sid = t.get("signal_id") if t.get("signal_id") is not None else t["id"]
         ist_ts = alert_worker.format_ist(t.get("timestamp"))
+        badge = "UNLOGGED" if str(t.get("execution_status") or "").upper() == "UNLOGGED" else str(t["status"])
         lines.append(
-            f"• <b>#{t['id']}</b> {html.escape(str(t['side']))} "
+            f"• <b>#{sid}</b> {html.escape(str(t['side']))} "
             f"<code>{html.escape(str(t['setup']))}</code> "
-            f"[{html.escape(str(t['status']))}] — {html.escape(ist_ts)}"
+            f"[{html.escape(badge)}] — {html.escape(ist_ts)}"
         )
     keyboard = alert_worker.build_trade_picker_keyboard(trades)
     ok, detail = alert_worker.send_telegram_message(
@@ -455,7 +658,7 @@ def _handle_log_command(chat_id: str | int, db_path: Path = DB_PATH) -> Dict[str
         reply_markup=keyboard,
         target_chat_ids=[str(chat_id)],
     )
-    return {"action": "log", "count": len(trades), "telegram_sent": ok, "detail": detail}
+    return {"action": "log", "user_id": uid, "count": len(trades), "telegram_sent": ok, "detail": detail}
 
 
 def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[str, Any]:
@@ -464,6 +667,13 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
     message = cb.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
     message_id = message.get("message_id")
+    from_user = cb.get("from") or {}
+    user_id = str(from_user.get("id") or chat_id or "").strip()
+
+    if not user_id:
+        if cb_id:
+            alert_worker.answer_callback_query(cb_id, "Unable to identify user.")
+        return {"ok": False, "error": "Missing user_id in callback_query"}
 
     parts = data.split(":")
     if len(parts) < 2:
@@ -473,24 +683,25 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
 
     prefix = parts[0]
     try:
-        trade_id = int(parts[1])
+        signal_id = int(parts[1])
     except ValueError:
         if cb_id:
-            alert_worker.answer_callback_query(cb_id, "Invalid trade ID.")
-        return {"ok": False, "error": f"Invalid trade_id in callback_data: {data}"}
+            alert_worker.answer_callback_query(cb_id, "Invalid signal ID.")
+        return {"ok": False, "error": f"Invalid signal_id in callback_data: {data}"}
 
     if prefix == "pick":
         with get_db(db_path) as conn:
-            row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            row = ensure_user_trade_row(conn, signal_id, user_id)
+            uname = get_user_name(conn, user_id)
         if row is None:
             if cb_id:
-                alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} not found.")
-            return {"ok": False, "error": f"Trade #{trade_id} not found"}
+                alert_worker.answer_callback_query(cb_id, f"Signal #{signal_id} not found.")
+            return {"ok": False, "error": f"Signal #{signal_id} not found"}
 
         if cb_id:
-            alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} selected.")
+            alert_worker.answer_callback_query(cb_id, f"Signal #{signal_id} selected.")
         text = (
-            f"<b>Tap 1 — Confirm Outcome for Trade #{trade_id}</b>\n"
+            f"<b>Tap 1 — Confirm Outcome for Signal #{signal_id} ({html.escape(uname)})</b>\n"
             f"Symbol: <code>{html.escape(str(row['symbol']))}</code> | Side: <code>{html.escape(str(row['side']))}</code>\n"
             f"Setup: <code>{html.escape(str(row['setup']))}</code>\n"
             f"Entry: <code>{row['entry']}</code> | SL: <code>{row['sl']}</code> | TP: <code>{row['tp']}</code> | R:R: <code>{float(row['rr'] or 0):.2f}:1</code>"
@@ -500,9 +711,9 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
                 chat_id,
                 int(message_id),
                 text,
-                reply_markup=alert_worker.build_outcome_keyboard(trade_id),
+                reply_markup=alert_worker.build_outcome_keyboard(signal_id),
             )
-        return {"ok": True, "step": "pick", "trade_id": trade_id}
+        return {"ok": True, "step": "pick", "user_id": user_id, "signal_id": signal_id, "trade_id": signal_id}
 
     if prefix == "out" and len(parts) == 3:
         outcome = parts[2].upper()
@@ -512,11 +723,12 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
             return {"ok": False, "error": f"Unsupported outcome: {outcome}"}
 
         with get_db(db_path) as conn:
-            row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            row = ensure_user_trade_row(conn, signal_id, user_id)
             if row is None:
                 if cb_id:
-                    alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} not found.")
-                return {"ok": False, "error": f"Trade #{trade_id} not found"}
+                    alert_worker.answer_callback_query(cb_id, f"Signal #{signal_id} not found.")
+                return {"ok": False, "error": f"Signal #{signal_id} not found"}
+            uname = get_user_name(conn, user_id)
 
             rr_val = float(row["rr"] or 0.0)
             if outcome == "WIN":
@@ -530,11 +742,11 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
 
             conn.execute(
                 """
-                UPDATE trades
+                UPDATE user_trades
                 SET status = ?, execution_status = ?, actual_r = ?
-                WHERE id = ?
+                WHERE signal_id = ? AND user_id = ?
                 """,
-                (new_status, exec_status, actual_r, trade_id),
+                (new_status, exec_status, actual_r, signal_id, user_id),
             )
 
         if cb_id:
@@ -542,8 +754,8 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
 
         r_str = f"{actual_r:+.2f}R" if actual_r is not None else "N/A"
         text = (
-            f"<b>Outcome Saved — {html.escape(OUTCOME_LABELS[outcome])} ({r_str})</b>\n"
-            f"Trade: <code>#{trade_id}</code> | <code>{html.escape(str(row['symbol']))}</code> {html.escape(str(row['side']))}\n"
+            f"<b>Outcome Saved ({html.escape(uname)}) — {html.escape(OUTCOME_LABELS[outcome])} ({r_str})</b>\n"
+            f"Signal: <code>#{signal_id}</code> | <code>{html.escape(str(row['symbol']))}</code> {html.escape(str(row['side']))}\n"
             f"Setup: <code>{html.escape(str(row['setup']))}</code>\n\n"
             "<b>Tap 2 — Audit Your Discipline:</b>"
         )
@@ -552,12 +764,14 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
                 chat_id,
                 int(message_id),
                 text,
-                reply_markup=alert_worker.build_discipline_keyboard(trade_id),
+                reply_markup=alert_worker.build_discipline_keyboard(signal_id),
             )
         return {
             "ok": True,
             "step": "outcome",
-            "trade_id": trade_id,
+            "user_id": user_id,
+            "signal_id": signal_id,
+            "trade_id": signal_id,
             "status": new_status,
             "execution_status": exec_status,
             "actual_r": actual_r,
@@ -571,15 +785,16 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
             return {"ok": False, "error": f"Unsupported discipline tag: {tag}"}
 
         with get_db(db_path) as conn:
-            row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            row = ensure_user_trade_row(conn, signal_id, user_id)
             if row is None:
                 if cb_id:
-                    alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} not found.")
-                return {"ok": False, "error": f"Trade #{trade_id} not found"}
+                    alert_worker.answer_callback_query(cb_id, f"Signal #{signal_id} not found.")
+                return {"ok": False, "error": f"Signal #{signal_id} not found"}
+            uname = get_user_name(conn, user_id)
 
             conn.execute(
-                "UPDATE trades SET discipline_tag = ? WHERE id = ?",
-                (tag, trade_id),
+                "UPDATE user_trades SET discipline_tag = ? WHERE signal_id = ? AND user_id = ?",
+                (tag, signal_id, user_id),
             )
 
         if cb_id:
@@ -589,7 +804,7 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
         actual_r = row["actual_r"]
         r_str = f"{float(actual_r):+.2f}R" if actual_r is not None else "N/A"
         confirm_text = (
-            f"<b>✅ TRADE #{trade_id} AUDITED</b>\n"
+            f"<b>✅ SIGNAL #{signal_id} AUDITED — {html.escape(uname)}</b>\n"
             f"Logged At: <code>{html.escape(ist_now)}</code>\n"
             f"Symbol: <code>{html.escape(str(row['symbol']))}</code> | Side: <code>{html.escape(str(row['side']))}</code>\n"
             f"Setup: <code>{html.escape(str(row['setup']))}</code>\n"
@@ -606,7 +821,9 @@ def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[
         return {
             "ok": True,
             "step": "discipline",
-            "trade_id": trade_id,
+            "user_id": user_id,
+            "signal_id": signal_id,
+            "trade_id": signal_id,
             "discipline_tag": tag,
             "logged_at_ist": ist_now,
         }
@@ -667,15 +884,20 @@ def health() -> Dict[str, Any]:
 
 
 @app.get("/stats")
-def stats() -> Dict[str, Any]:
+def stats(user_id: Optional[str] = None) -> Dict[str, Any]:
     init_db()
     with get_db() as conn:
+        if user_id:
+            return get_user_stats(conn, user_id)
+
         rows = conn.execute("SELECT DISTINCT setup FROM trades ORDER BY setup").fetchall()
         by_setup = [get_setup_win_rates(conn, r["setup"]) for r in rows]
         by_session = get_session_stats(conn)
         summary = get_overall_and_discipline_stats(conn)
         open_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades WHERE status = 'OPEN'").fetchone()["cnt"]
         total_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades").fetchone()["cnt"]
+        profile_rows = conn.execute("SELECT user_id FROM user_profiles ORDER BY rowid ASC").fetchall()
+        users_summary = {r["user_id"]: get_user_stats(conn, r["user_id"]) for r in profile_rows}
     return {
         "total_trades": int(total_count),
         "open_trades": int(open_count),
@@ -684,6 +906,7 @@ def stats() -> Dict[str, Any]:
         "discipline": summary["discipline"],
         "setups": by_setup,
         "sessions": by_session,
+        "users": users_summary,
     }
 
 
@@ -714,15 +937,16 @@ async def telegram_webhook(request: Request) -> Dict[str, Any]:
 
     cmd = text.split()[0].split("@")[0].lower()
     if cmd == "/log":
-        return _handle_log_command(chat_id, db_path=DB_PATH)
+        return _handle_log_command(chat_id, db_path=DB_PATH, user_id=str(chat_id))
 
     if cmd == "/stats":
-        stats_data = stats()
+        with get_db() as conn:
+            stats_data = get_user_stats(conn, str(chat_id))
         reply = format_stats_telegram_message(stats_data)
         ok, detail = alert_worker.send_telegram_message(
             reply, parse_mode="HTML", target_chat_ids=[str(chat_id)]
         )
-        return {"action": "stats", "telegram_sent": ok, "detail": detail, "stats": stats_data}
+        return {"action": "stats", "user_id": str(chat_id), "telegram_sent": ok, "detail": detail, "stats": stats_data}
 
     return {"ok": True, "ignored": True, "text": text}
 
@@ -785,6 +1009,25 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             )
             trade_id = cur.lastrowid
 
+            # Fan out pending UNLOGGED row to EVERY registered user in `user_trades`
+            registered_users = conn.execute(
+                "SELECT user_id, user_name FROM user_profiles ORDER BY rowid ASC"
+            ).fetchall()
+            for u in registered_users:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO user_trades (
+                        signal_id, user_id, user_name, timestamp, symbol, setup, tier,
+                        side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL)
+                    """,
+                    (
+                        trade_id, u["user_id"], u["user_name"], ts, symbol,
+                        setup, tier, side, entry, sl, tp, rr,
+                    ),
+                )
+
         ai_note = ""
         telegram_sent = False
         telegram_detail = "Skipped (notify=false)"
@@ -832,6 +1075,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 last_90d_wr=win_rates["last_90d"]["win_rate_pct"],
                 has_history=(win_rates["all_time"]["total"] > 0 or win_rates["last_90d"]["total"] > 0),
                 news_warning=news_warning,
+                signal_id=int(trade_id),
             )
 
         return {

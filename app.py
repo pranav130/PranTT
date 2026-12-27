@@ -28,6 +28,7 @@ import alert_worker
 import data_fetcher
 import smc_detector
 import strategy_backtester
+import webhook_tracker
 
 # ------------------------------------------------------------------------------
 # Page Config & Dark-Mode Terminal Theme (#0b0f19)
@@ -284,6 +285,75 @@ if "verdicts" not in st.session_state:
     st.session_state["verdicts"] = {}
 if "copilot_chats" not in st.session_state:
     st.session_state["copilot_chats"] = {}
+if "auth_user" not in st.session_state:
+    st.session_state["auth_user"] = None
+
+# ------------------------------------------------------------------------------
+# Multi-Tenant Login Gate (User + PIN via USER_DIRECTORY or fallback admin)
+# ------------------------------------------------------------------------------
+
+def _load_login_users() -> List[Dict[str, str]]:
+    users = alert_worker.load_user_directory()
+    if users:
+        return users
+    # Single-admin fallback if neither USER_DIRECTORY nor TELEGRAM_CHAT_ID is set
+    return [{
+        "user_id": "admin",
+        "user_name": "Admin",
+        "pin": alert_worker._get_env_or_st_secret("ADMIN_PIN") or "1234",
+    }]
+
+
+login_users = _load_login_users()
+if st.session_state["auth_user"] is None:
+    st.markdown(
+        "<h2 style='margin-bottom:0.2rem; color:#f8fafc;'>ICT / SMC Futures Intelligence Terminal</h2>"
+        "<p style='color:#94a3b8; margin-top:0; font-size:0.88rem;'>"
+        "Multi-Tenant Personal Trading Terminal — Sign in with your Trader Profile &amp; PIN</p>",
+        unsafe_allow_html=True,
+    )
+    _, login_col, _ = st.columns([1.2, 1.4, 1.2])
+    with login_col:
+        with st.form("multi_user_login_form", clear_on_submit=False):
+            st.markdown("#### 🔐 Trader Sign-In")
+            labels = [f"{u['user_name']} ({u['user_id'][-4:]})" for u in login_users]
+            selected_idx = st.selectbox("Trader", range(len(labels)), format_func=lambda i: labels[i])
+            pin_input = st.text_input("PIN", type="password", placeholder="Enter your PIN")
+            submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+            if submitted:
+                chosen = login_users[selected_idx]
+                if pin_input.strip() == str(chosen["pin"]).strip():
+                    st.session_state["auth_user"] = chosen
+                    st.session_state["copilot_chats"] = {}
+                    st.rerun()
+                else:
+                    st.error("Invalid PIN for the selected trader profile.")
+        st.caption(
+            "Configure `USER_DIRECTORY` in `.env` or `st.secrets` as JSON "
+            "`{\"<chat_id>\": {\"name\": \"Pranav\", \"pin\": \"1234\"}, ...}`."
+        )
+    st.stop()
+
+current_user: Dict[str, str] = st.session_state["auth_user"]
+current_user_id: str = str(current_user["user_id"])
+current_user_name: str = str(current_user["user_name"])
+
+# Ensure DB schema & load strictly isolated stats for logged-in user
+webhook_tracker.init_db()
+with webhook_tracker.get_db() as _conn:
+    personal_stats = webhook_tracker.get_user_stats(_conn, current_user_id)
+    personal_trade_rows = _conn.execute(
+        """
+        SELECT signal_id, timestamp, symbol, setup, tier, side, entry, sl, tp, rr,
+               status, execution_status, discipline_tag, actual_r
+        FROM user_trades
+        WHERE user_id = ?
+        ORDER BY COALESCE(signal_id, id) DESC, id DESC
+        LIMIT 250
+        """,
+        (current_user_id,),
+    ).fetchall()
+    personal_trades = [dict(r) for r in personal_trade_rows]
 
 # ------------------------------------------------------------------------------
 # Header & Top Controls
@@ -339,7 +409,11 @@ active_verdict = st.session_state["verdicts"].get(verdict_key)
 # Main Tabs: Live Terminal | Backtest Lab
 # ------------------------------------------------------------------------------
 
-tab_live, tab_backtest = st.tabs(["📡 Live Terminal", "🧪 Backtest Lab & Watchlist"])
+tab_live, tab_journal, tab_backtest = st.tabs([
+    "📡 Live Terminal",
+    f"📒 My Journal ({current_user_name})",
+    "🧪 Backtest Lab & Watchlist",
+])
 
 with tab_live:
     # KPI Row
@@ -479,6 +553,35 @@ with tab_live:
         st.code(smc_detector.format_analysis_json(smc), language="json")
 
 
+with tab_journal:
+    st.markdown(f"### Personal Trade Journal & Discipline — `{current_user_name}`")
+    st.caption(f"Strictly isolated view for Telegram ID `{current_user_id}` (`user_trades`).")
+
+    at_b = personal_stats["all_time"]
+    d90_b = personal_stats["last_90d"]
+    rf_b = personal_stats["discipline"]["rule_followed"]
+    rb_b = personal_stats["discipline"]["rule_broken"]
+    emo_skips = personal_stats["discipline"]["emotional_skips"]
+
+    pm1, pm2, pm3, pm4, pm5 = st.columns(5)
+    pm1.metric("All-Time WR / Net R", f"{at_b['win_rate_pct']:.1f}%", f"{at_b['net_r']:+.2f}R")
+    pm2.metric("Last 90d WR / Net R", f"{d90_b['win_rate_pct']:.1f}%", f"{d90_b['net_r']:+.2f}R")
+    pm3.metric("Rule-Followed WR", f"{rf_b['win_rate_pct']:.1f}%", f"{rf_b['net_r']:+.2f}R")
+    pm4.metric("Rule-Broken WR", f"{rb_b['win_rate_pct']:.1f}%", f"{rb_b['net_r']:+.2f}R")
+    pm5.metric("Emotional Skips", f"{emo_skips}", f"{personal_stats['open_trades']} open/unlogged")
+
+    if personal_trades:
+        j_df = pd.DataFrame(personal_trades)
+        if "timestamp" in j_df.columns:
+            j_df["timestamp"] = j_df["timestamp"].apply(_to_ist_str)
+        st.dataframe(j_df, use_container_width=True, hide_index=True)
+    else:
+        st.info(
+            f"No personal trades logged yet for **{current_user_name}**. "
+            "Tap buttons on incoming Telegram alerts or send `/log` in Telegram to begin tracking."
+        )
+
+
 with tab_backtest:
     st.markdown("### Backtest Lab (`backtesting.py`)")
     b1, b2, b3, b4 = st.columns(4)
@@ -568,8 +671,16 @@ with tab_backtest:
 # ------------------------------------------------------------------------------
 
 with st.sidebar:
+    st.markdown(f"### 👤 {current_user_name}")
+    st.caption(f"Isolated ID: `{current_user_id}` | Total Trades: `{personal_stats['total_trades']}`")
+    if st.button("🚪 Logout", key="sidebar_logout_btn", use_container_width=True):
+        st.session_state["auth_user"] = None
+        st.session_state["copilot_chats"] = {}
+        st.rerun()
+
+    st.divider()
     st.markdown("### 🤖 Strategy Copilot")
-    st.caption(f"Grounded in live `{symbol}` ({mode}) SMC data.")
+    st.caption(f"Grounded in live `{symbol}` ({mode}) SMC data & `{current_user_name}`'s stats.")
 
     if st.button("📨 Test Telegram Connection", key="sidebar_tg_test", use_container_width=True):
         with st.spinner("Testing Telegram..."):
@@ -613,6 +724,13 @@ with st.sidebar:
                 verdict_json=active_verdict,
                 mode=mode,
                 chat_history=prior_history,
+                user_context={
+                    "user_id": current_user_id,
+                    "user_name": current_user_name,
+                    "all_time": personal_stats["all_time"],
+                    "last_90d": personal_stats["last_90d"],
+                    "discipline": personal_stats["discipline"],
+                },
             )
         updated_history = (
             prior_history
