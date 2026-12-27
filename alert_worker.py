@@ -126,9 +126,23 @@ def append_trade_journal(
 # Resilient Telegram Delivery (ISP throttling / timeout retries)
 # ------------------------------------------------------------------------------
 
+def _get_env_or_st_secret(key: str) -> str:
+    """Read a config value from os.environ, falling back to Streamlit st.secrets if available."""
+    val = os.getenv(key, "").strip()
+    if val:
+        return val
+    try:
+        import streamlit as st
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _parse_telegram_chat_ids() -> List[str]:
     """Parse one or more comma-separated Chat IDs from TELEGRAM_CHAT_ID."""
-    raw = os.getenv("TELEGRAM_CHAT_ID", "")
+    raw = _get_env_or_st_secret("TELEGRAM_CHAT_ID")
     return [cid.strip() for cid in raw.split(",") if cid.strip() and cid.strip() != "your_telegram_chat_id_here"]
 
 
@@ -214,7 +228,7 @@ def send_telegram_message(
     Send a Telegram message to one or more comma-separated Chat IDs in TELEGRAM_CHAT_ID.
     Each recipient is sent independently so one failed/blocked chat never stops the others.
     """
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
     chat_ids = _parse_telegram_chat_ids()
 
     if not token or token == "your_telegram_bot_token_here":
@@ -358,7 +372,7 @@ def send_telegram_photo(
     Send a PNG image with caption via Telegram Bot API `sendPhoto` to one or more
     comma-separated Chat IDs in TELEGRAM_CHAT_ID independently.
     """
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
     chat_ids = _parse_telegram_chat_ids()
 
     if not token or token == "your_telegram_bot_token_here":
