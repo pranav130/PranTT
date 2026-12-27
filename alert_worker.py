@@ -24,6 +24,7 @@ import html
 import json
 import logging
 import os
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -165,13 +166,16 @@ def _send_single_telegram_message(
     max_retries: int,
     timeouts: Tuple[int, ...],
     backoff_seconds: Tuple[float, ...],
+    reply_markup: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
-    payload = {
+    payload: Dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": parse_mode,
         "disable_web_page_preview": True,
     }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     last_error = "Unknown error"
     for attempt in range(1, max_retries + 1):
         timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
@@ -223,13 +227,20 @@ def send_telegram_message(
     max_retries: int = 3,
     timeouts: Tuple[int, ...] = (12, 20, 30),
     backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+    reply_markup: Optional[Dict[str, Any]] = None,
+    target_chat_ids: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """
-    Send a Telegram message to one or more comma-separated Chat IDs in TELEGRAM_CHAT_ID.
+    Send a Telegram message to one or more comma-separated Chat IDs in TELEGRAM_CHAT_ID
+    (or an explicit `target_chat_ids` override).
     Each recipient is sent independently so one failed/blocked chat never stops the others.
     """
     token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
-    chat_ids = _parse_telegram_chat_ids()
+    chat_ids = (
+        [str(cid).strip() for cid in target_chat_ids if str(cid).strip()]
+        if target_chat_ids is not None
+        else _parse_telegram_chat_ids()
+    )
 
     if not token or token == "your_telegram_bot_token_here":
         return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
@@ -241,13 +252,150 @@ def send_telegram_message(
     details: List[str] = []
     for cid in chat_ids:
         ok, detail = _send_single_telegram_message(
-            url, cid, text, parse_mode, max_retries, timeouts, backoff_seconds
+            url,
+            cid,
+            text,
+            parse_mode,
+            max_retries,
+            timeouts,
+            backoff_seconds,
+            reply_markup=reply_markup,
         )
         if ok:
             delivered += 1
         details.append(detail)
 
     return (delivered > 0), f"Delivered {delivered}/{len(chat_ids)} | " + "; ".join(details)
+
+
+# ------------------------------------------------------------------------------
+# Two-Way Telegram Webhook & Inline Keyboard Helpers
+# ------------------------------------------------------------------------------
+
+DEFAULT_WEBHOOK_URL = "https://prantt.onrender.com/telegram-webhook"
+
+
+def build_outcome_keyboard(trade_id: int) -> Dict[str, Any]:
+    """Tap 1 inline keyboard: trade outcome selection."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Won (TP)", "callback_data": f"out:{trade_id}:WIN"},
+                {"text": "Lost (SL)", "callback_data": f"out:{trade_id}:LOSS"},
+            ],
+            [
+                {"text": "Breakeven", "callback_data": f"out:{trade_id}:BE"},
+                {"text": "Skipped", "callback_data": f"out:{trade_id}:SKIPPED"},
+            ],
+        ]
+    }
+
+
+def build_discipline_keyboard(trade_id: int) -> Dict[str, Any]:
+    """Tap 2 inline keyboard: post-trade discipline tag selection."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Followed Rules 100%", "callback_data": f"disc:{trade_id}:RULE_FOLLOWED"},
+            ],
+            [
+                {"text": "Chased / FOMO", "callback_data": f"disc:{trade_id}:FOMO_CHASE"},
+                {"text": "Closed Early (Fear)", "callback_data": f"disc:{trade_id}:EARLY_EXIT"},
+            ],
+            [
+                {"text": "Moved SL", "callback_data": f"disc:{trade_id}:MOVED_SL"},
+                {"text": "Emotional Skip", "callback_data": f"disc:{trade_id}:EMOTIONAL_SKIP"},
+            ],
+        ]
+    }
+
+
+def build_trade_picker_keyboard(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Inline keyboard listing recent OPEN or UNAUDITED trades for `/log`."""
+    rows: List[List[Dict[str, str]]] = []
+    for t in trades:
+        tid = int(t["id"])
+        side = str(t.get("side") or "").upper()
+        status = str(t.get("status") or "").upper()
+        setup = str(t.get("setup") or "")
+        short_setup = setup if len(setup) <= 22 else setup[:21] + "…"
+        rows.append([
+            {
+                "text": f"#{tid} {side} {short_setup} [{status}]",
+                "callback_data": f"pick:{tid}",
+            }
+        ])
+    return {"inline_keyboard": rows}
+
+
+def _telegram_api_post(method: str, payload: Dict[str, Any], timeout: int = 15) -> Tuple[bool, str]:
+    token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
+    if not token or token == "your_telegram_bot_token_here":
+        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    try:
+        resp = requests.post(url, json=payload, timeout=(timeout, timeout))
+        if resp.status_code == 200:
+            logger.info("Telegram %s -> HTTP 200 OK", method)
+            return True, f"OK (HTTP 200)"
+        desc = _telegram_error_description(resp)
+        err = f"HTTP {resp.status_code}: {desc}"
+        logger.error("Telegram %s -> FAILED %s", method, err)
+        return False, err
+    except requests.RequestException as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        logger.error("Telegram %s -> FAILED %s", method, err)
+        return False, err
+
+
+def set_telegram_webhook(webhook_url: str = DEFAULT_WEBHOOK_URL) -> Tuple[bool, str]:
+    """Register the Render webhook URL via Telegram Bot API `setWebhook`."""
+    return _telegram_api_post(
+        "setWebhook",
+        {
+            "url": webhook_url,
+            "allowed_updates": ["message", "callback_query"],
+        },
+    )
+
+
+def answer_callback_query(callback_query_id: str, text: str = "") -> Tuple[bool, str]:
+    payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text[:200]
+    return _telegram_api_post("answerCallbackQuery", payload, timeout=10)
+
+
+def edit_telegram_message(
+    chat_id: str | int,
+    message_id: int,
+    text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+    parse_mode: str = "HTML",
+) -> Tuple[bool, str]:
+    payload: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "message_id": int(message_id),
+        "text": text,
+        "parse_mode": parse_mode,
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    return _telegram_api_post("editMessageText", payload, timeout=12)
+
+
+def edit_telegram_reply_markup(
+    chat_id: str | int,
+    message_id: int,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    payload: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "message_id": int(message_id),
+        "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []},
+    }
+    return _telegram_api_post("editMessageReplyMarkup", payload, timeout=12)
 
 
 def test_telegram_connection() -> Tuple[bool, str]:
@@ -589,10 +737,20 @@ def send_webhook_close_alert(
     tp: float,
     rr: float,
     win_rate_summary: str,
+    trade_id: Optional[int] = None,
 ) -> Tuple[bool, str]:
-    """Send a concise Telegram notification when an OPEN webhook trade hits TP or SL."""
+    """
+    Send a Telegram notification when an OPEN webhook trade hits TP or SL.
+    When `trade_id` is supplied, attaches the Tap 1 inline keyboard to audit
+    execution outcome and post-trade discipline.
+    """
     icon = "✅" if status == "WIN" else "❌"
     alert_time = format_ist()
+    audit_prompt = (
+        f"\n\n<b>Tap 1 — Confirm Outcome for Trade #{trade_id}:</b>"
+        if trade_id is not None
+        else ""
+    )
     msg = (
         f"{icon} <b>TRADE CLOSED — {html.escape(status)}</b>\n"
         f"Closed Time: <code>{html.escape(alert_time)}</code>\n"
@@ -600,8 +758,96 @@ def send_webhook_close_alert(
         f"Setup: <code>{html.escape(setup)}</code>\n"
         f"Entry: <code>{entry}</code> | SL: <code>{sl}</code> | TP: <code>{tp}</code> | R:R: <code>{rr:.2f}:1</code>\n"
         f"Updated Win Rate: <code>{html.escape(win_rate_summary)}</code>"
+        f"{audit_prompt}"
     )
-    return send_telegram_message(msg, parse_mode="HTML")
+    markup = build_outcome_keyboard(int(trade_id)) if trade_id is not None else None
+    return send_telegram_message(msg, parse_mode="HTML", reply_markup=markup)
+
+
+# ------------------------------------------------------------------------------
+# Sunday Weekly AI Leak Review
+# ------------------------------------------------------------------------------
+
+RULE_BROKEN_TAGS = ("FOMO_CHASE", "EARLY_EXIT", "MOVED_SL")
+LEAK_AUDIT_TAGS = ("FOMO_CHASE", "EARLY_EXIT", "MOVED_SL", "EMOTIONAL_SKIP")
+
+
+def run_weekly_audit(
+    db_path: Optional[Path | str] = None,
+    notify: bool = True,
+) -> Dict[str, Any]:
+    """
+    Query all Rule-Broken and EMOTIONAL_SKIP trades from the last 7 days,
+    run Gemini 3.5 Flash-Lite (`ai_engine.generate_weekly_leak_review`) to diagnose
+    the #1 recurring psychological leak and next week's corrective rule,
+    and optionally send the report to Telegram.
+    """
+    target_db = Path(db_path) if db_path else (PROJECT_DIR / "xauusd_trades.db")
+    if not target_db.exists():
+        return {
+            "status": "error",
+            "error": f"Database not found: {target_db}",
+            "flagged_count": 0,
+            "telegram_sent": False,
+        }
+
+    conn = sqlite3.connect(str(target_db))
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+        if "discipline_tag" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN discipline_tag TEXT DEFAULT 'UNAUDITED'")
+        if "execution_status" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN execution_status TEXT DEFAULT 'EXECUTED'")
+        if "actual_r" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN actual_r REAL")
+        conn.commit()
+
+        rows = conn.execute(
+            """
+            SELECT * FROM trades
+            WHERE discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL', 'EMOTIONAL_SKIP')
+              AND datetime(timestamp) >= datetime('now', '-7 days')
+            ORDER BY datetime(timestamp) DESC, id DESC
+            """
+        ).fetchall()
+        flagged = [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+    ai_review = ai_engine.generate_weekly_leak_review(flagged)
+    tag_counts: Dict[str, int] = {tag: 0 for tag in LEAK_AUDIT_TAGS}
+    for t in flagged:
+        tag = str(t.get("discipline_tag") or "").upper()
+        if tag in tag_counts:
+            tag_counts[tag] += 1
+
+    now_ist = format_ist()
+    breakdown_lines = " | ".join(f"{k}: {v}" for k, v in tag_counts.items())
+    msg = (
+        "<b>🧠 WEEKLY AI DISCIPLINE &amp; LEAK REVIEW</b>\n"
+        f"Report Time: <code>{html.escape(now_ist)}</code>\n"
+        f"Window: <code>Last 7 Days</code> | Flagged Trades: <code>{len(flagged)}</code>\n"
+        f"Breakdown: <code>{html.escape(breakdown_lines)}</code>\n\n"
+        f"{html.escape(ai_review[:3200])}"
+    )
+
+    telegram_sent = False
+    telegram_detail = "Skipped (notify=false)"
+    if notify:
+        telegram_sent, telegram_detail = send_telegram_message(msg, parse_mode="HTML")
+
+    return {
+        "status": "ok",
+        "db_path": str(target_db),
+        "generated_at_ist": now_ist,
+        "flagged_count": len(flagged),
+        "tag_counts": tag_counts,
+        "flagged_trades": flagged,
+        "ai_review": ai_review,
+        "telegram_sent": telegram_sent,
+        "telegram_detail": telegram_detail,
+    }
 
 
 # ------------------------------------------------------------------------------
@@ -735,12 +981,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="ICT/SMC Futures Telegram Alert Worker")
     parser.add_argument("--once", action="store_true", help="Run a single scan cycle and exit.")
     parser.add_argument("--test-telegram", action="store_true", help="Send a test Telegram message and exit.")
+    parser.add_argument("--weekly-audit", action="store_true", help="Run the 7-day AI discipline leak review and send to Telegram.")
+    parser.add_argument("--db-path", type=str, default=None, help="Optional SQLite DB path override for --weekly-audit.")
+    parser.add_argument("--no-notify", action="store_true", help="Skip Telegram delivery for --weekly-audit dry runs.")
     args = parser.parse_args()
 
     if args.test_telegram:
         success, info = test_telegram_connection()
         print(f"Telegram Test: {'SUCCESS' if success else 'FAILED'} — {info}")
         raise SystemExit(0 if success else 1)
+
+    if args.weekly_audit:
+        result = run_weekly_audit(db_path=args.db_path, notify=not args.no_notify)
+        print(json.dumps(result, indent=2))
+        raise SystemExit(0 if result.get("status") == "ok" else 1)
 
     if args.once:
         result = run_scan_once()

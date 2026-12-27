@@ -426,6 +426,72 @@ def review_webhook_setup(
         return f"Gemini note unavailable ({type(exc).__name__}). Follow strict SL/TP risk management."
 
 
+def generate_weekly_leak_review(trades: List[Dict[str, Any]]) -> str:
+    """
+    Analyze the past 7 days of Rule-Broken (FOMO_CHASE, EARLY_EXIT, MOVED_SL)
+    and EMOTIONAL_SKIP trades using Gemini 3.5 Flash-Lite to diagnose the trader's
+    #1 recurring psychological leak and next week's concrete corrective rule.
+    """
+    if not trades:
+        return (
+            "Zero Rule-Broken or Emotional Skip trades logged in the last 7 days. "
+            "Maintain execution discipline next week and keep auditing every closed trade via /log."
+        )
+
+    compact_trades = [
+        {
+            "id": t.get("id"),
+            "timestamp_ist": _to_ist_str(t.get("timestamp")),
+            "symbol": t.get("symbol"),
+            "setup": t.get("setup"),
+            "side": t.get("side"),
+            "status": t.get("status"),
+            "execution_status": t.get("execution_status"),
+            "discipline_tag": t.get("discipline_tag"),
+            "rr": t.get("rr"),
+            "actual_r": t.get("actual_r"),
+        }
+        for t in trades
+    ]
+
+    prompt = (
+        f"Review these {len(compact_trades)} Rule-Broken / Emotional Skip XAUUSD ICT/SMC trades "
+        f"from the past 7 days (as of {_to_ist_str(datetime.now(timezone.utc))}):\n"
+        f"```json\n{json.dumps(compact_trades, indent=2)}\n```\n\n"
+        "Respond concisely in plain text with:\n"
+        "1. #1 Recurring Psychological Leak (cite exact tag counts and impact in R).\n"
+        "2. Pattern / Trigger (setup, side, or IST timing pattern if visible).\n"
+        "3. Next Week's Single Non-Negotiable Corrective Rule (one measurable rule)."
+    )
+    try:
+        client = _get_client()
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are a blunt, institutional trading performance psychologist. "
+                    "Base your diagnosis strictly on the provided trade log data. "
+                    "Never invent trades or numbers."
+                ),
+                temperature=0.2,
+            ),
+        )
+        return (response.text or "").strip() or "Weekly leak review returned empty output."
+    except Exception as exc:
+        logger.warning("Gemini generate_weekly_leak_review skipped (%s): %s", type(exc).__name__, exc)
+        tag_counts: Dict[str, int] = {}
+        for t in trades:
+            tag = str(t.get("discipline_tag") or "UNKNOWN")
+            tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        top_tag, top_cnt = max(tag_counts.items(), key=lambda kv: kv[1])
+        return (
+            f"AI summary unavailable ({type(exc).__name__}). "
+            f"Top logged leak: {top_tag} ({top_cnt}/{len(trades)} flagged trades). "
+            f"Next week's rule: pause trading after any {top_tag} occurrence until next session."
+        )
+
+
 if __name__ == "__main__":
     import data_fetcher
     import smc_detector

@@ -24,7 +24,9 @@ Run locally:
 
 from __future__ import annotations
 
+import html
 import logging
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -33,7 +35,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import ai_engine
@@ -139,6 +141,20 @@ def init_db(db_path: Path = DB_PATH) -> None:
             )
             """
         )
+        # Safe additive migrations preserving all existing historical rows
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(trades)").fetchall()
+        }
+        migrations = (
+            ("execution_status", "ALTER TABLE trades ADD COLUMN execution_status TEXT DEFAULT 'EXECUTED'"),
+            ("discipline_tag", "ALTER TABLE trades ADD COLUMN discipline_tag TEXT DEFAULT 'UNAUDITED'"),
+            ("actual_r", "ALTER TABLE trades ADD COLUMN actual_r REAL"),
+        )
+        for col_name, ddl in migrations:
+            if col_name not in existing_cols:
+                conn.execute(ddl)
+                logger.info("Migrated trades table: added column '%s'", col_name)
 
 
 def _calc_win_rate_bucket(wins: int, losses: int) -> Dict[str, Any]:
@@ -267,6 +283,338 @@ def get_session_stats(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     return results
 
 
+def _realized_r(status: str, rr: Any, actual_r: Any) -> float:
+    if actual_r is not None:
+        return float(actual_r)
+    s = (status or "").upper()
+    if s == "WIN":
+        return float(rr or 0.0)
+    if s == "LOSS":
+        return -1.0
+    return 0.0
+
+
+def _bucket_from_rows(rows: List[sqlite3.Row]) -> Dict[str, Any]:
+    wins = 0
+    losses = 0
+    be = 0
+    net_r = 0.0
+    for r in rows:
+        s = str(r["status"] or "").upper()
+        if s == "WIN":
+            wins += 1
+            net_r += _realized_r(s, r["rr"], r["actual_r"])
+        elif s == "LOSS":
+            losses += 1
+            net_r += _realized_r(s, r["rr"], r["actual_r"])
+        elif s == "BE":
+            be += 1
+            net_r += _realized_r(s, r["rr"], r["actual_r"])
+    decided = wins + losses
+    pct = round((wins / decided) * 100.0, 1) if decided > 0 else 0.0
+    return {
+        "wins": wins,
+        "losses": losses,
+        "be": be,
+        "total": decided,
+        "total_with_be": decided + be,
+        "win_rate_pct": pct,
+        "net_r": round(net_r, 2),
+    }
+
+
+def get_overall_and_discipline_stats(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Compute All-Time, Last 90-Day, Rule-Followed vs. Rule-Broken stats + EMOTIONAL_SKIP count."""
+    all_rows = conn.execute(
+        "SELECT status, rr, actual_r FROM trades WHERE status IN ('WIN', 'LOSS', 'BE')"
+    ).fetchall()
+    d90_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM trades
+        WHERE status IN ('WIN', 'LOSS', 'BE')
+          AND datetime(timestamp) >= datetime('now', '-90 days')
+        """
+    ).fetchall()
+    followed_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM trades
+        WHERE discipline_tag = 'RULE_FOLLOWED'
+          AND status IN ('WIN', 'LOSS', 'BE')
+        """
+    ).fetchall()
+    broken_rows = conn.execute(
+        """
+        SELECT status, rr, actual_r FROM trades
+        WHERE discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL')
+          AND status IN ('WIN', 'LOSS', 'BE')
+        """
+    ).fetchall()
+    skip_row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM trades WHERE discipline_tag = 'EMOTIONAL_SKIP'"
+    ).fetchone()
+
+    return {
+        "all_time": _bucket_from_rows(all_rows),
+        "last_90d": _bucket_from_rows(d90_rows),
+        "discipline": {
+            "rule_followed": _bucket_from_rows(followed_rows),
+            "rule_broken": _bucket_from_rows(broken_rows),
+            "emotional_skips": int(skip_row["cnt"] or 0),
+        },
+    }
+
+
+def format_stats_telegram_message(stats_data: Dict[str, Any]) -> str:
+    """Format dual win-rate & discipline breakdown for Telegram `/stats` replies."""
+    at = stats_data["all_time"]
+    d90 = stats_data["last_90d"]
+    disc = stats_data["discipline"]
+    rf = disc["rule_followed"]
+    rb = disc["rule_broken"]
+    skips = disc["emotional_skips"]
+
+    def _fmt(b: Dict[str, Any]) -> str:
+        if b["total"] == 0 and b.get("be", 0) == 0:
+            return "N/A (0 trades) | Net R: 0.00R"
+        sign = "+" if b["net_r"] >= 0 else ""
+        return f"{b['win_rate_pct']:.1f}% ({b['wins']}W/{b['losses']}L/{b.get('be', 0)}BE) | Net R: {sign}{b['net_r']:.2f}R"
+
+    return (
+        "<b>📊 XAUUSD PERFORMANCE &amp; DISCIPLINE STATS</b>\n"
+        f"Updated: <code>{html.escape(alert_worker.format_ist())}</code>\n"
+        f"Total Trades: <code>{stats_data['total_trades']}</code> | Open: <code>{stats_data['open_trades']}</code>\n\n"
+        "<b>Performance Windows</b>\n"
+        f"• All-Time: <code>{html.escape(_fmt(at))}</code>\n"
+        f"• Last 90d: <code>{html.escape(_fmt(d90))}</code>\n\n"
+        "<b>Discipline Audit (Side-by-Side)</b>\n"
+        f"• ✅ Rule-Followed: <code>{html.escape(_fmt(rf))}</code>\n"
+        f"• ⚠️ Rule-Broken:   <code>{html.escape(_fmt(rb))}</code>\n"
+        f"• 🚫 Emotional Skips: <code>{skips}</code>"
+    )
+
+
+OUTCOME_LABELS = {
+    "WIN": "Won (TP)",
+    "LOSS": "Lost (SL)",
+    "BE": "Breakeven",
+    "SKIPPED": "Skipped",
+}
+
+DISCIPLINE_LABELS = {
+    "RULE_FOLLOWED": "Followed Rules 100%",
+    "FOMO_CHASE": "Chased / FOMO",
+    "EARLY_EXIT": "Closed Early (Fear)",
+    "MOVED_SL": "Moved SL",
+    "EMOTIONAL_SKIP": "Emotional Skip",
+}
+
+
+def register_telegram_webhook(
+    webhook_url: str = alert_worker.DEFAULT_WEBHOOK_URL,
+) -> Dict[str, Any]:
+    """Helper to register the Telegram webhook URL via `setWebhook`."""
+    ok, detail = alert_worker.set_telegram_webhook(webhook_url)
+    return {"ok": ok, "webhook_url": webhook_url, "detail": detail}
+
+
+def _handle_log_command(chat_id: str | int, db_path: Path = DB_PATH) -> Dict[str, Any]:
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, timestamp, symbol, setup, side, status, execution_status, discipline_tag, rr
+            FROM trades
+            WHERE status = 'OPEN'
+               OR discipline_tag = 'UNAUDITED'
+               OR discipline_tag IS NULL
+            ORDER BY id DESC
+            LIMIT 5
+            """
+        ).fetchall()
+        trades = [dict(r) for r in rows]
+
+    if not trades:
+        msg = "✅ All trades are audited and closed. Nothing pending in <code>/log</code>."
+        ok, detail = alert_worker.send_telegram_message(
+            msg, parse_mode="HTML", target_chat_ids=[str(chat_id)]
+        )
+        return {"action": "log", "count": 0, "telegram_sent": ok, "detail": detail}
+
+    lines = ["<b>📝 Select a Trade to Log / Audit (Last 5 OPEN or UNAUDITED):</b>"]
+    for t in trades:
+        ist_ts = alert_worker.format_ist(t.get("timestamp"))
+        lines.append(
+            f"• <b>#{t['id']}</b> {html.escape(str(t['side']))} "
+            f"<code>{html.escape(str(t['setup']))}</code> "
+            f"[{html.escape(str(t['status']))}] — {html.escape(ist_ts)}"
+        )
+    keyboard = alert_worker.build_trade_picker_keyboard(trades)
+    ok, detail = alert_worker.send_telegram_message(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        target_chat_ids=[str(chat_id)],
+    )
+    return {"action": "log", "count": len(trades), "telegram_sent": ok, "detail": detail}
+
+
+def _handle_callback_query(cb: Dict[str, Any], db_path: Path = DB_PATH) -> Dict[str, Any]:
+    cb_id = str(cb.get("id") or "")
+    data = str(cb.get("data") or "").strip()
+    message = cb.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    message_id = message.get("message_id")
+
+    parts = data.split(":")
+    if len(parts) < 2:
+        if cb_id:
+            alert_worker.answer_callback_query(cb_id, "Invalid button payload.")
+        return {"ok": False, "error": f"Invalid callback_data: {data}"}
+
+    prefix = parts[0]
+    try:
+        trade_id = int(parts[1])
+    except ValueError:
+        if cb_id:
+            alert_worker.answer_callback_query(cb_id, "Invalid trade ID.")
+        return {"ok": False, "error": f"Invalid trade_id in callback_data: {data}"}
+
+    if prefix == "pick":
+        with get_db(db_path) as conn:
+            row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        if row is None:
+            if cb_id:
+                alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} not found.")
+            return {"ok": False, "error": f"Trade #{trade_id} not found"}
+
+        if cb_id:
+            alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} selected.")
+        text = (
+            f"<b>Tap 1 — Confirm Outcome for Trade #{trade_id}</b>\n"
+            f"Symbol: <code>{html.escape(str(row['symbol']))}</code> | Side: <code>{html.escape(str(row['side']))}</code>\n"
+            f"Setup: <code>{html.escape(str(row['setup']))}</code>\n"
+            f"Entry: <code>{row['entry']}</code> | SL: <code>{row['sl']}</code> | TP: <code>{row['tp']}</code> | R:R: <code>{float(row['rr'] or 0):.2f}:1</code>"
+        )
+        if chat_id is not None and message_id is not None:
+            alert_worker.edit_telegram_message(
+                chat_id,
+                int(message_id),
+                text,
+                reply_markup=alert_worker.build_outcome_keyboard(trade_id),
+            )
+        return {"ok": True, "step": "pick", "trade_id": trade_id}
+
+    if prefix == "out" and len(parts) == 3:
+        outcome = parts[2].upper()
+        if outcome not in OUTCOME_LABELS:
+            if cb_id:
+                alert_worker.answer_callback_query(cb_id, "Unsupported outcome.")
+            return {"ok": False, "error": f"Unsupported outcome: {outcome}"}
+
+        with get_db(db_path) as conn:
+            row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            if row is None:
+                if cb_id:
+                    alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} not found.")
+                return {"ok": False, "error": f"Trade #{trade_id} not found"}
+
+            rr_val = float(row["rr"] or 0.0)
+            if outcome == "WIN":
+                new_status, exec_status, actual_r = "WIN", "EXECUTED", rr_val
+            elif outcome == "LOSS":
+                new_status, exec_status, actual_r = "LOSS", "EXECUTED", -1.0
+            elif outcome == "BE":
+                new_status, exec_status, actual_r = "BE", "EXECUTED", 0.0
+            else:  # SKIPPED
+                new_status, exec_status, actual_r = "SKIPPED", "SKIPPED", None
+
+            conn.execute(
+                """
+                UPDATE trades
+                SET status = ?, execution_status = ?, actual_r = ?
+                WHERE id = ?
+                """,
+                (new_status, exec_status, actual_r, trade_id),
+            )
+
+        if cb_id:
+            alert_worker.answer_callback_query(cb_id, f"Saved: {OUTCOME_LABELS[outcome]}")
+
+        r_str = f"{actual_r:+.2f}R" if actual_r is not None else "N/A"
+        text = (
+            f"<b>Outcome Saved — {html.escape(OUTCOME_LABELS[outcome])} ({r_str})</b>\n"
+            f"Trade: <code>#{trade_id}</code> | <code>{html.escape(str(row['symbol']))}</code> {html.escape(str(row['side']))}\n"
+            f"Setup: <code>{html.escape(str(row['setup']))}</code>\n\n"
+            "<b>Tap 2 — Audit Your Discipline:</b>"
+        )
+        if chat_id is not None and message_id is not None:
+            alert_worker.edit_telegram_message(
+                chat_id,
+                int(message_id),
+                text,
+                reply_markup=alert_worker.build_discipline_keyboard(trade_id),
+            )
+        return {
+            "ok": True,
+            "step": "outcome",
+            "trade_id": trade_id,
+            "status": new_status,
+            "execution_status": exec_status,
+            "actual_r": actual_r,
+        }
+
+    if prefix == "disc" and len(parts) == 3:
+        tag = parts[2].upper()
+        if tag not in DISCIPLINE_LABELS:
+            if cb_id:
+                alert_worker.answer_callback_query(cb_id, "Unsupported discipline tag.")
+            return {"ok": False, "error": f"Unsupported discipline tag: {tag}"}
+
+        with get_db(db_path) as conn:
+            row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            if row is None:
+                if cb_id:
+                    alert_worker.answer_callback_query(cb_id, f"Trade #{trade_id} not found.")
+                return {"ok": False, "error": f"Trade #{trade_id} not found"}
+
+            conn.execute(
+                "UPDATE trades SET discipline_tag = ? WHERE id = ?",
+                (tag, trade_id),
+            )
+
+        if cb_id:
+            alert_worker.answer_callback_query(cb_id, f"Logged: {DISCIPLINE_LABELS[tag]}")
+
+        ist_now = alert_worker.format_ist()
+        actual_r = row["actual_r"]
+        r_str = f"{float(actual_r):+.2f}R" if actual_r is not None else "N/A"
+        confirm_text = (
+            f"<b>✅ TRADE #{trade_id} AUDITED</b>\n"
+            f"Logged At: <code>{html.escape(ist_now)}</code>\n"
+            f"Symbol: <code>{html.escape(str(row['symbol']))}</code> | Side: <code>{html.escape(str(row['side']))}</code>\n"
+            f"Setup: <code>{html.escape(str(row['setup']))}</code>\n"
+            f"Outcome: <code>{html.escape(str(row['status']))}</code> ({html.escape(r_str)})\n"
+            f"Discipline: <code>{html.escape(DISCIPLINE_LABELS[tag])}</code> (<code>{tag}</code>)"
+        )
+        if chat_id is not None and message_id is not None:
+            alert_worker.edit_telegram_message(
+                chat_id,
+                int(message_id),
+                confirm_text,
+                reply_markup={"inline_keyboard": []},
+            )
+        return {
+            "ok": True,
+            "step": "discipline",
+            "trade_id": trade_id,
+            "discipline_tag": tag,
+            "logged_at_ist": ist_now,
+        }
+
+    if cb_id:
+        alert_worker.answer_callback_query(cb_id, "Unknown action.")
+    return {"ok": False, "error": f"Unhandled callback_data: {data}"}
+
+
 # ------------------------------------------------------------------------------
 # Request Schema
 # ------------------------------------------------------------------------------
@@ -296,6 +644,9 @@ class WebhookPayload(BaseModel):
 def on_startup() -> None:
     init_db()
     logger.info("Initialized SQLite database at %s", DB_PATH)
+    if os.getenv("AUTO_SET_TELEGRAM_WEBHOOK", "").strip().lower() in ("1", "true", "yes"):
+        res = register_telegram_webhook()
+        logger.info("Telegram setWebhook startup registration: %s", res)
 
 
 @app.get("/")
@@ -321,14 +672,66 @@ def stats() -> Dict[str, Any]:
         rows = conn.execute("SELECT DISTINCT setup FROM trades ORDER BY setup").fetchall()
         by_setup = [get_setup_win_rates(conn, r["setup"]) for r in rows]
         by_session = get_session_stats(conn)
+        summary = get_overall_and_discipline_stats(conn)
         open_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades WHERE status = 'OPEN'").fetchone()["cnt"]
         total_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades").fetchone()["cnt"]
     return {
         "total_trades": int(total_count),
         "open_trades": int(open_count),
+        "all_time": summary["all_time"],
+        "last_90d": summary["last_90d"],
+        "discipline": summary["discipline"],
         "setups": by_setup,
         "sessions": by_session,
     }
+
+
+@app.post("/setup-telegram-webhook")
+def setup_telegram_webhook(url: str = alert_worker.DEFAULT_WEBHOOK_URL) -> Dict[str, Any]:
+    """Register the public webhook URL with Telegram Bot API `setWebhook`."""
+    return register_telegram_webhook(webhook_url=url)
+
+
+@app.post("/telegram-webhook")
+async def telegram_webhook(request: Request) -> Dict[str, Any]:
+    """Handle incoming Telegram commands (`/log`, `/stats`) and 2-tap `callback_query` updates."""
+    init_db()
+    try:
+        update = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}")
+
+    if "callback_query" in update:
+        return _handle_callback_query(update["callback_query"], db_path=DB_PATH)
+
+    message = update.get("message") or update.get("edited_message") or {}
+    text = str(message.get("text") or "").strip()
+    chat_id = (message.get("chat") or {}).get("id")
+
+    if not text or chat_id is None:
+        return {"ok": True, "ignored": True}
+
+    cmd = text.split()[0].split("@")[0].lower()
+    if cmd == "/log":
+        return _handle_log_command(chat_id, db_path=DB_PATH)
+
+    if cmd == "/stats":
+        stats_data = stats()
+        reply = format_stats_telegram_message(stats_data)
+        ok, detail = alert_worker.send_telegram_message(
+            reply, parse_mode="HTML", target_chat_ids=[str(chat_id)]
+        )
+        return {"action": "stats", "telegram_sent": ok, "detail": detail, "stats": stats_data}
+
+    return {"ok": True, "ignored": True, "text": text}
+
+
+@app.get("/weekly-audit")
+@app.post("/weekly-audit")
+def weekly_audit(notify: bool = True) -> Dict[str, Any]:
+    """Run the 7-day Rule-Broken / EMOTIONAL_SKIP AI leak review and send to Telegram."""
+    init_db()
+    return alert_worker.run_weekly_audit(db_path=DB_PATH, notify=notify)
 
 
 @app.post("/tv-webhook")
@@ -505,6 +908,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                     tp=t["tp"],
                     rr=t["rr"],
                     win_rate_summary=t["win_rates"]["formatted"],
+                    trade_id=int(t["id"]),
                 )
 
         return {
