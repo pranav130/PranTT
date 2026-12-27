@@ -16,7 +16,9 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 import feedparser
 import pandas as pd
@@ -90,13 +92,34 @@ NEWS_FEEDS: List[Dict[str, str]] = [
     {"name": "Investing.com", "url": "https://www.investing.com/rss/news.rss"},
 ]
 
-HIGH_IMPACT_KEYWORDS = {
-    "fomc", "fed", "powell", "cpi", "ppi", "nfp", "payroll", "inflation",
-    "interest rate", "rate cut", "rate hike", "gdp", "ecb", "boj", "boe",
-    "unemployment", "retail sales", "pce", "treasury", "yield", "tariff",
-    "bitcoin", "btc", "eth", "ethereum", "solana", "gold", "nasdaq", "etf",
-    "sec", "liquidation", "usd", "xau",
+# Strict High-Impact (Red-Folder) News Filter for XAUUSD & BTCUSD
+USD_HIGH_IMPACT_KEYWORDS = (
+    "fomc", "fed ", "federal reserve", "powell", "fed chair", "fed speech",
+    "cpi", "core cpi", "nfp", "non-farm", "nonfarm", "payroll", "pce", "core pce",
+    "gdp", "ppi", "interest rate", "rate cut", "rate hike", "rate decision",
+    "unemployment", "jobless claims", "retail sales", "ism ", "treasury",
+    "yield", "inflation", "tariff", "xau", "gold", "us dollar", "dxy",
+)
+
+BTC_HIGH_IMPACT_KEYWORDS = (
+    "bitcoin", "btc", "spot etf", "bitcoin etf", "sec ", "cftc", "regulatory",
+    "regulation", "crackdown", "ban", "treasury reserve", "strategic reserve",
+    "halving", "macro", "fomc", "fed ", "powell", "cpi", "pce", "rate cut",
+    "rate hike", "tariff",
+)
+
+GLOBAL_CB_SHOCK_KEYWORDS = (
+    "emergency rate", "surprise rate", "central bank shock", "rate shock",
+    "emergency cut", "emergency hike", "currency intervention", "bank collapse",
+    "sovereign default", "systemic risk", "emergency liquidity",
+)
+
+UNRELATED_CURRENCIES = {
+    "AUD", "NZD", "CAD", "CHF", "GBP", "JPY", "EUR",
+    "CNY", "CNH", "SEK", "NOK", "MXN", "SGD", "HKD",
 }
+
+FF_TIMEZONE = ZoneInfo("America/New_York")
 
 OHLCV_AGG = {
     "open": "first",
@@ -486,22 +509,178 @@ def fetch_multi_timeframe(
 
 
 # ------------------------------------------------------------------------------
-# Macro & Crypto News via RSS (feedparser)
+# Macro & Crypto News via RSS (Strict High-Impact USD & BTC Filter)
 # ------------------------------------------------------------------------------
 
+def _is_global_cb_shock(text: str) -> bool:
+    lower = f" {text.lower()} "
+    return any(kw in lower for kw in GLOBAL_CB_SHOCK_KEYWORDS)
+
+
+def _mentions_unrelated_currency_only(text: str) -> bool:
+    upper = text.upper()
+    has_unrelated = any(
+        (f" {cur} " in f" {upper} ") or (f"{cur}/" in upper) or (f"/{cur}" in upper) or (f"[{cur}" in upper)
+        for cur in UNRELATED_CURRENCIES
+    )
+    if not has_unrelated:
+        return False
+    lower = f" {text.lower()} "
+    has_target_asset = any(tok in lower for tok in ("usd", "xau", "gold", "btc", "bitcoin", "fomc", "fed ", "powell"))
+    return not has_target_asset
+
+
+def _classify_headline_scope(title: str, summary: str, source: str) -> Optional[str]:
+    """
+    Return 'USD', 'BTC', 'GLOBAL_SHOCK', or None if the headline should be dropped.
+    Drops all Low/Medium chatter and unrelated currencies unless tied to a global
+    central bank shock.
+    """
+    combined = f"{title} {summary}".strip()
+    lower = f" {combined.lower()} "
+
+    if _is_global_cb_shock(combined):
+        return "GLOBAL_SHOCK"
+
+    if _mentions_unrelated_currency_only(combined):
+        return None
+
+    is_btc = any(kw in lower for kw in BTC_HIGH_IMPACT_KEYWORDS)
+    is_usd = any(kw in lower for kw in USD_HIGH_IMPACT_KEYWORDS)
+
+    if source == "CoinDesk":
+        return "BTC" if is_btc else None
+
+    if is_usd:
+        return "USD"
+    if is_btc and any(tok in lower for tok in ("bitcoin", "btc", "sec ", "cftc", "etf", "regulatory", "regulation")):
+        return "BTC"
+    return None
+
+
+def _parse_ff_event_datetime_utc(date_str: str, time_str: str) -> Optional[str]:
+    """Parse ForexFactory `<date>` (MM-DD-YYYY) and `<time>` (e.g. '8:30am') into UTC ISO-8601."""
+    d = (date_str or "").strip()
+    t = (time_str or "").strip().lower()
+    if not d:
+        return None
+    if not t or t in ("all day", "tentative"):
+        return None
+    for fmt in ("%m-%d-%Y %I:%M%p", "%m-%d-%Y %H:%M", "%Y-%m-%d %I:%M%p", "%Y-%m-%d %H:%M"):
+        try:
+            dt_local = datetime.strptime(f"{d} {t}", fmt).replace(tzinfo=FF_TIMEZONE)
+            return dt_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_rss_datetime_utc(raw: str) -> Optional[str]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        pass
+    try:
+        ts = pd.Timestamp(text)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return None
+
+
 def _is_high_impact(text: str) -> bool:
-    lower = text.lower()
-    return any(kw in lower for kw in HIGH_IMPACT_KEYWORDS)
+    return _classify_headline_scope(text, "", "") is not None
+
+
+def check_news_warning(
+    news_items: Optional[List[Dict[str, Any]]],
+    reference_time: Any = None,
+    window_minutes: int = 30,
+) -> Dict[str, Any]:
+    """
+    Return a structured warning dict whenever a High-Impact USD, BTC, or Global CB Shock
+    event is scheduled within ±`window_minutes` (default 30 min) of `reference_time`.
+    """
+    if reference_time is None:
+        ref_dt = datetime.now(timezone.utc)
+    elif isinstance(reference_time, datetime):
+        ref_dt = reference_time if reference_time.tzinfo is not None else reference_time.replace(tzinfo=timezone.utc)
+        ref_dt = ref_dt.astimezone(timezone.utc)
+    else:
+        try:
+            ts = pd.Timestamp(reference_time)
+            if ts.tzinfo is None:
+                ts = ts.tz_localize("UTC")
+            ref_dt = ts.tz_convert("UTC").to_pydatetime()
+        except Exception:
+            ref_dt = datetime.now(timezone.utc)
+
+    matched: List[Dict[str, Any]] = []
+    window_sec = int(window_minutes) * 60
+
+    for item in news_items or []:
+        if not item.get("high_impact"):
+            continue
+        scope = str(item.get("asset_scope") or "").upper()
+        if scope not in ("USD", "BTC", "GLOBAL_SHOCK"):
+            continue
+        sched_raw = item.get("scheduled_at") or item.get("published")
+        iso = _parse_rss_datetime_utc(str(sched_raw)) if sched_raw else None
+        if not iso:
+            continue
+        try:
+            ev_dt = datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        delta_sec = (ev_dt - ref_dt).total_seconds()
+        if abs(delta_sec) <= window_sec:
+            matched.append({
+                "source": item.get("source"),
+                "title": item.get("title"),
+                "currency": item.get("currency") or scope,
+                "scheduled_at": iso,
+                "minutes_delta": round(delta_sec / 60.0, 1),
+            })
+
+    if not matched:
+        return {
+            "active": False,
+            "window_minutes": int(window_minutes),
+            "events": [],
+            "summary": "",
+        }
+
+    matched.sort(key=lambda e: abs(e["minutes_delta"]))
+    top = matched[0]
+    rel = f"in {abs(top['minutes_delta']):.0f}m" if top["minutes_delta"] >= 0 else f"{abs(top['minutes_delta']):.0f}m ago"
+    summary = f"High-impact {top['currency']} event {rel}: {top['title']}"
+    return {
+        "active": True,
+        "window_minutes": int(window_minutes),
+        "events": matched,
+        "summary": summary,
+    }
 
 
 def get_macro_news(
-    limit_per_feed: int = 5,
-    max_total: int = 15,
+    limit_per_feed: int = 8,
+    max_total: int = 12,
     timeout: int = 8,
 ) -> List[Dict[str, Any]]:
     """
-    Fetch recent macro economic events and crypto market headlines from
-    CoinDesk, ForexFactory, and Investing.com RSS/XML feeds.
+    Fetch ONLY High-Impact (Red-Folder) macro & crypto events affecting Gold (XAUUSD)
+    and Bitcoin (BTCUSD):
+    - ForexFactory: ONLY `High` impact `USD` events (or unrelated currencies if tied
+      to a major global central bank shock). Drops all Low & Medium impact events.
+    - CoinDesk / Investing.com: ONLY High-Impact USD/Gold or BTC/Crypto regulatory
+      and macro headlines.
     """
     items: List[Dict[str, Any]] = []
 
@@ -521,45 +700,64 @@ def get_macro_news(
                 count = 0
                 for ev in root.findall("event"):
                     impact = (ev.findtext("impact") or "").strip()
-                    if impact.lower() not in ("high", "medium"):
+                    if impact.lower() != "high":
                         continue
                     title = (ev.findtext("title") or "").strip()
-                    country = (ev.findtext("country") or "").strip()
+                    country = (ev.findtext("country") or "").strip().upper()
+                    if country != "USD" and not _is_global_cb_shock(title):
+                        continue
                     date_str = (ev.findtext("date") or "").strip()
                     time_str = (ev.findtext("time") or "").strip()
                     forecast = (ev.findtext("forecast") or "").strip()
                     previous = (ev.findtext("previous") or "").strip()
+                    scheduled_at = _parse_ff_event_datetime_utc(date_str, time_str)
                     items.append({
                         "source": name,
-                        "title": f"[{country} {impact}] {title}",
+                        "title": f"[{country} HIGH] {title}",
+                        "currency": country,
+                        "impact": "High",
+                        "asset_scope": "USD" if country == "USD" else "GLOBAL_SHOCK",
                         "published": f"{date_str} {time_str}".strip(),
+                        "scheduled_at": scheduled_at,
                         "summary": f"Forecast: {forecast or 'N/A'} | Previous: {previous or 'N/A'}",
                         "link": ev.findtext("url") or url,
-                        "high_impact": impact.lower() == "high",
+                        "high_impact": True,
                     })
                     count += 1
                     if count >= limit_per_feed:
                         break
                 continue
 
-            for entry in parsed.entries[:limit_per_feed]:
+            count = 0
+            for entry in parsed.entries:
                 title = (entry.get("title") or "").strip()
                 summary = (entry.get("summary") or "").strip()
+                scope = _classify_headline_scope(title, summary, name)
+                if scope is None:
+                    continue
                 published = (entry.get("published") or entry.get("updated") or "").strip()
+                scheduled_at = _parse_rss_datetime_utc(published)
                 link = (entry.get("link") or url).strip()
                 items.append({
                     "source": name,
                     "title": title,
+                    "currency": scope,
+                    "impact": "High",
+                    "asset_scope": scope,
                     "published": published,
+                    "scheduled_at": scheduled_at,
                     "summary": summary[:280],
                     "link": link,
-                    "high_impact": _is_high_impact(f"{title} {summary}"),
+                    "high_impact": True,
                 })
+                count += 1
+                if count >= limit_per_feed:
+                    break
         except Exception as exc:
             logger.debug("Feed %s skipped: %s", name, exc)
 
-    # Prioritize high-impact items while preserving order within each group
-    items.sort(key=lambda x: (not x["high_impact"], x["source"] != "ForexFactory"))
+    # Prioritize scheduled ForexFactory USD Red-Folder events first
+    items.sort(key=lambda x: (x["source"] != "ForexFactory", x.get("scheduled_at") or "9999"))
     return items[:max_total]
 
 

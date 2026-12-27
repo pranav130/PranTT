@@ -416,6 +416,7 @@ def format_alert_message(
     verdict: Dict[str, Any],
     smc_json: Dict[str, Any],
     candle_ts: Optional[str] = None,
+    news_warning: Optional[Dict[str, Any]] = None,
 ) -> str:
     direction = verdict.get("verdict", "WAIT")
     icon = "🟢" if direction == "LONG" else "🔴"
@@ -425,9 +426,17 @@ def format_alert_message(
     target_label = "PDH/PDL" if model == "INTRADAY" else "PWH/PWL"
     alert_time = format_ist()
     candle_line = f"Candle: <code>{html.escape(format_ist(candle_ts))}</code>\n" if candle_ts else ""
+    active_warn = news_warning or verdict.get("news_warning") or {}
+    news_line = (
+        f"⚠️ <b>NEWS WARNING (±{active_warn.get('window_minutes', 30)}m):</b> "
+        f"{html.escape(str(active_warn.get('summary', 'High-impact event nearby.')))}\n"
+        if active_warn.get("active")
+        else ""
+    )
 
     return (
         f"{icon} <b>ICT/SMC SIGNAL — {html.escape(direction)}</b>\n"
+        f"{news_line}"
         f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
         f"{candle_line}"
         f"Model: <code>{html.escape(model)}</code> | Symbol: <code>{html.escape(symbol)}</code>\n"
@@ -668,6 +677,7 @@ def send_webhook_alert(
     all_time_wr: float = 0.0,
     last_90d_wr: float = 0.0,
     has_history: bool = True,
+    news_warning: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """
     Send a formatted Telegram alert for a TradingView webhook trade setup.
@@ -680,9 +690,16 @@ def send_webhook_alert(
     icon = "🟢" if direction == "LONG" else "🔴"
     alert_time = format_ist()
     session_line = f"Session: <code>{html.escape(session)}</code>\n" if session else ""
+    news_line = (
+        f"⚠️ <b>NEWS WARNING (±{news_warning.get('window_minutes', 30)}m):</b> "
+        f"{html.escape(str(news_warning.get('summary', 'High-impact event nearby.')))}\n"
+        if news_warning and news_warning.get("active")
+        else ""
+    )
     note_block = f"\n\n<i>{html.escape(ai_note[:380])}</i>" if ai_note else ""
     msg = (
         f"{icon} <b>TRADINGVIEW WEBHOOK — {html.escape(direction)}</b>\n"
+        f"{news_line}"
         f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
         f"{session_line}"
         f"Symbol: <code>{html.escape(symbol)}</code> | Tier: <code>{html.escape(tier)}</code>\n"
@@ -868,12 +885,14 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
     """Run one pure-Python pre-filtered scan across all watchlist symbols."""
     watchlist = symbols or load_watchlist()
     history = load_alert_history()
-    news = data_fetcher.get_macro_news(limit_per_feed=2, max_total=6)
+    news = data_fetcher.get_macro_news(limit_per_feed=8, max_total=12)
+    news_warning = data_fetcher.check_news_warning(news, window_minutes=30)
 
     stats = {
         "symbols_scanned": 0,
         "gemini_calls": 0,
         "alerts_sent": 0,
+        "news_warning": news_warning,
         "errors": [],
     }
 
@@ -908,6 +927,7 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
                 smc_json=smc_json,
                 flow_data=market_data.get("flow"),
                 news_data=news,
+                news_warning=news_warning,
             )
 
             direction = verdict.get("verdict", "WAIT")
@@ -916,7 +936,9 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
                 continue
 
             alert_key = f"{dedup_prefix}{direction}"
-            message = format_alert_message(mode, symbol, verdict, smc_json, candle_ts=candle_ts)
+            message = format_alert_message(
+                mode, symbol, verdict, smc_json, candle_ts=candle_ts, news_warning=news_warning
+            )
             ok, detail = send_telegram_message(message)
             if ok:
                 stats["alerts_sent"] += 1

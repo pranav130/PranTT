@@ -273,9 +273,10 @@ def evaluate_setup(
     smc_json: Dict[str, Any],
     flow_data: Optional[Dict[str, Any]] = None,
     news_data: Optional[List[Dict[str, Any]]] = None,
+    news_warning: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate an ICT/SMC futures setup using Gemini 2.5 Flash under strict gatekeeper rules.
+    Evaluate an ICT/SMC futures setup using Gemini 3.5 Flash-Lite under strict gatekeeper rules.
     `mode` must be `"INTRADAY"` or `"SWING"`.
     """
     norm_mode = mode.strip().upper()
@@ -284,9 +285,24 @@ def evaluate_setup(
 
     compact_smc = _compact_smc_for_prompt(smc_json, norm_mode)
     compact_news = [
-        {"source": n.get("source"), "title": n.get("title"), "high_impact": n.get("high_impact")}
+        {
+            "source": n.get("source"),
+            "currency": n.get("currency"),
+            "title": n.get("title"),
+            "scheduled_at": n.get("scheduled_at"),
+            "high_impact": n.get("high_impact"),
+        }
         for n in (news_data or [])[:6]
+        if n.get("high_impact")
     ]
+    warn_payload = news_warning or {"active": False, "window_minutes": 30, "events": [], "summary": ""}
+    warn_block = (
+        f"\n### ⚠️ ACTIVE NEWS WARNING (±{warn_payload.get('window_minutes', 30)}m):\n"
+        f"{warn_payload.get('summary', '')}\n"
+        "Explicitly flag elevated slippage/spread/whipsaw risk in `reasoning` and `invalidation_rule`.\n"
+        if warn_payload.get("active")
+        else ""
+    )
 
     user_prompt = (
         f"Evaluate **{symbol.upper()}** under the **{norm_mode}** Futures Model.\n\n"
@@ -294,8 +310,9 @@ def evaluate_setup(
         f"```json\n{json.dumps(compact_smc, indent=2)}\n```\n\n"
         f"### Derivatives Flow (Open Interest & Funding):\n"
         f"```json\n{json.dumps(flow_data or smc_json.get('flow', {}), indent=2)}\n```\n\n"
-        f"### Recent Macro & Market Headlines:\n"
-        f"```json\n{json.dumps(compact_news, indent=2)}\n```\n\n"
+        f"### High-Impact USD & BTC Macro Headlines:\n"
+        f"```json\n{json.dumps(compact_news, indent=2)}\n```\n"
+        f"{warn_block}\n"
         "Apply the strict gatekeeper rule. Return ONLY the required JSON object."
     )
 
@@ -311,13 +328,17 @@ def evaluate_setup(
             ),
         )
         parsed = _extract_json(response.text or "")
-        return _normalize_verdict(parsed)
+        verdict = _normalize_verdict(parsed)
+        verdict["news_warning"] = warn_payload
+        return verdict
     except Exception as exc:
         logger.error("Gemini evaluate_setup failed for %s (%s): %s", symbol, norm_mode, exc)
-        return _wait_fallback(
+        fallback = _wait_fallback(
             f"AI evaluation unavailable ({type(exc).__name__}: {exc}). Defaulting safely to WAIT.",
             model_data=smc_json.get("models", {}).get(norm_mode, {}),
         )
+        fallback["news_warning"] = warn_payload
+        return fallback
 
 
 def ask_copilot(
@@ -388,11 +409,19 @@ def review_webhook_setup(
     tp: float,
     rr: float,
     win_rate_summary: str,
+    news_warning: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Generate a concise Gemini note for an incoming TradingView ICT/SMC webhook alert,
-    incorporating historical All-Time and Last 90-Day win rates.
+    incorporating historical All-Time and Last 90-Day win rates and optional ±30m
+    high-impact USD/BTC news warnings.
     """
+    warn_line = ""
+    if news_warning and news_warning.get("active"):
+        warn_line = (
+            f"- NEWS WARNING (±{news_warning.get('window_minutes', 30)}m): "
+            f"{news_warning.get('summary', 'High-impact USD/BTC event nearby.')}\n"
+        )
     prompt = (
         f"A TradingView ICT/SMC webhook alert just fired at { _to_ist_str(datetime.now(timezone.utc)) }.\n"
         f"- Symbol: {symbol}\n"
@@ -403,9 +432,10 @@ def review_webhook_setup(
         f"- Stop-Loss: {sl}\n"
         f"- Take-Profit: {tp}\n"
         f"- Risk-to-Reward: {rr:.2f}:1\n"
-        f"- Historical Performance: {win_rate_summary}\n\n"
+        f"- Historical Performance: {win_rate_summary}\n"
+        f"{warn_line}\n"
         "In 2 crisp sentences (plain text, no markdown bullets), evaluate the setup quality, "
-        "tier conviction, and what invalidates the trade."
+        "tier conviction, and what invalidates the trade (and warn on volatility if NEWS WARNING is present)."
     )
     try:
         client = _get_client()

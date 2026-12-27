@@ -40,6 +40,7 @@ from pydantic import BaseModel, Field
 
 import ai_engine
 import alert_worker
+import data_fetcher
 
 logger = logging.getLogger(__name__)
 
@@ -787,8 +788,22 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         ai_note = ""
         telegram_sent = False
         telegram_detail = "Skipped (notify=false)"
+        news_warning: Dict[str, Any] = {
+            "active": False,
+            "window_minutes": 30,
+            "events": [],
+            "summary": "",
+        }
 
         if payload.notify:
+            try:
+                news_items = data_fetcher.get_macro_news(limit_per_feed=8, max_total=12)
+                news_warning = data_fetcher.check_news_warning(
+                    news_items, reference_time=ts, window_minutes=30
+                )
+            except Exception as exc:
+                logger.warning("News warning check failed (%s); continuing without warning.", exc)
+
             ai_note = ai_engine.review_webhook_setup(
                 symbol=symbol,
                 setup=setup,
@@ -799,6 +814,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 tp=tp,
                 rr=rr,
                 win_rate_summary=win_rates["formatted"],
+                news_warning=news_warning,
             )
             telegram_sent, telegram_detail = alert_worker.send_webhook_alert(
                 symbol=symbol,
@@ -815,6 +831,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 all_time_wr=win_rates["all_time"]["win_rate_pct"],
                 last_90d_wr=win_rates["last_90d"]["win_rate_pct"],
                 has_history=(win_rates["all_time"]["total"] > 0 or win_rates["last_90d"]["total"] > 0),
+                news_warning=news_warning,
             )
 
         return {
@@ -832,6 +849,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "rr": rr,
             "status": "OPEN",
             "win_rates": win_rates,
+            "news_warning": news_warning,
             "ai_note": ai_note,
             "telegram_sent": telegram_sent,
             "telegram_detail": telegram_detail,
