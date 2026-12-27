@@ -126,6 +126,83 @@ def append_trade_journal(
 # Resilient Telegram Delivery (ISP throttling / timeout retries)
 # ------------------------------------------------------------------------------
 
+def _parse_telegram_chat_ids() -> List[str]:
+    """Parse one or more comma-separated Chat IDs from TELEGRAM_CHAT_ID."""
+    raw = os.getenv("TELEGRAM_CHAT_ID", "")
+    return [cid.strip() for cid in raw.split(",") if cid.strip() and cid.strip() != "your_telegram_chat_id_here"]
+
+
+def _telegram_error_description(resp: requests.Response) -> str:
+    """Extract Telegram Bot API `description` field for clear diagnostics."""
+    try:
+        desc = resp.json().get("description")
+        if desc:
+            return str(desc)
+    except Exception:
+        pass
+    return resp.text[:240]
+
+
+def _send_single_telegram_message(
+    url: str,
+    chat_id: str,
+    text: str,
+    parse_mode: str,
+    max_retries: int,
+    timeouts: Tuple[int, ...],
+    backoff_seconds: Tuple[float, ...],
+) -> Tuple[bool, str]:
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": parse_mode,
+        "disable_web_page_preview": True,
+    }
+    last_error = "Unknown error"
+    for attempt in range(1, max_retries + 1):
+        timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
+        try:
+            resp = requests.post(url, json=payload, timeout=(timeout, timeout))
+            if resp.status_code == 200:
+                logger.info("Telegram sendMessage [%s] -> HTTP 200 OK (attempt %d/%d)", chat_id, attempt, max_retries)
+                return True, f"{chat_id}: OK (HTTP 200, attempt {attempt}/{max_retries})"
+
+            desc = _telegram_error_description(resp)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                retry_after = 0.0
+                try:
+                    retry_after = float(resp.json().get("parameters", {}).get("retry_after", 0))
+                except Exception:
+                    pass
+                last_error = f"HTTP {resp.status_code}: {desc}"
+                logger.warning("Telegram sendMessage [%s] -> %s (retrying...)", chat_id, last_error)
+                if attempt < max_retries:
+                    wait = max(retry_after, backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)])
+                    time.sleep(wait)
+                    continue
+                logger.error("Telegram sendMessage [%s] -> FAILED %s", chat_id, last_error)
+                return False, f"{chat_id}: {last_error}"
+
+            err = f"HTTP {resp.status_code}: {desc}"
+            logger.error("Telegram sendMessage [%s] -> FAILED %s", chat_id, err)
+            return False, f"{chat_id}: {err}"
+
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < max_retries:
+                wait = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
+                logger.warning("Telegram sendMessage [%s] attempt %d/%d failed (%s). Retrying in %.1fs...", chat_id, attempt, max_retries, last_error, wait)
+                time.sleep(wait)
+                continue
+        except requests.exceptions.RequestException as exc:
+            err = f"RequestException: {exc}"
+            logger.error("Telegram sendMessage [%s] -> FAILED %s", chat_id, err)
+            return False, f"{chat_id}: {err}"
+
+    logger.error("Telegram sendMessage [%s] -> FAILED after %d attempts: %s", chat_id, max_retries, last_error)
+    return False, f"{chat_id}: Failed after {max_retries} attempts ({last_error})"
+
+
 def send_telegram_message(
     text: str,
     parse_mode: str = "HTML",
@@ -134,65 +211,29 @@ def send_telegram_message(
     backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
 ) -> Tuple[bool, str]:
     """
-    Send a Telegram message via Bot API with progressive timeouts, exponential
-    backoff, and clean error reporting for throttled/unreachable networks.
+    Send a Telegram message to one or more comma-separated Chat IDs in TELEGRAM_CHAT_ID.
+    Each recipient is sent independently so one failed/blocked chat never stops the others.
     """
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    chat_ids = _parse_telegram_chat_ids()
 
     if not token or token == "your_telegram_bot_token_here":
         return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
-    if not chat_id or chat_id == "your_telegram_chat_id_here":
+    if not chat_ids:
         return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": parse_mode,
-        "disable_web_page_preview": True,
-    }
+    delivered = 0
+    details: List[str] = []
+    for cid in chat_ids:
+        ok, detail = _send_single_telegram_message(
+            url, cid, text, parse_mode, max_retries, timeouts, backoff_seconds
+        )
+        if ok:
+            delivered += 1
+        details.append(detail)
 
-    last_error = "Unknown error"
-    for attempt in range(1, max_retries + 1):
-        timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
-        try:
-            resp = requests.post(url, json=payload, timeout=(timeout, timeout))
-            if resp.status_code == 200:
-                return True, f"Delivered (attempt {attempt}/{max_retries})."
-
-            # Rate-limited or transient Telegram server error -> retry
-            if resp.status_code == 429 or resp.status_code >= 500:
-                retry_after = 0.0
-                try:
-                    retry_after = float(resp.json().get("parameters", {}).get("retry_after", 0))
-                except Exception:
-                    pass
-                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
-                if attempt < max_retries:
-                    wait = max(retry_after, backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)])
-                    logger.warning("Telegram transient error (%s). Retrying in %.1fs...", last_error, wait)
-                    time.sleep(wait)
-                    continue
-                return False, last_error
-
-            # Non-retryable 4xx (e.g., invalid token or chat_id)
-            return False, f"HTTP {resp.status_code}: {resp.text[:240]}"
-
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
-            if attempt < max_retries:
-                wait = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
-                logger.warning(
-                    "Telegram request attempt %d/%d failed (%s). Possible ISP throttling; retrying in %.1fs...",
-                    attempt, max_retries, last_error, wait,
-                )
-                time.sleep(wait)
-                continue
-        except requests.exceptions.RequestException as exc:
-            return False, f"RequestException: {exc}"
-
-    return False, f"Failed after {max_retries} attempts: {last_error}"
+    return (delivered > 0), f"Delivered {delivered}/{len(chat_ids)} | " + "; ".join(details)
 
 
 def test_telegram_connection() -> Tuple[bool, str]:
@@ -239,39 +280,21 @@ def format_alert_message(
     )
 
 
-def send_telegram_photo(
-    image_path: Path | str,
-    caption: str,
-    parse_mode: str = "HTML",
-    max_retries: int = 3,
-    timeouts: Tuple[int, ...] = (15, 25, 35),
-    backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+def _send_single_telegram_photo(
+    url: str,
+    chat_id: str,
+    img_file: Path,
+    safe_caption: str,
+    parse_mode: str,
+    max_retries: int,
+    timeouts: Tuple[int, ...],
+    backoff_seconds: Tuple[float, ...],
 ) -> Tuple[bool, str]:
-    """
-    Send a PNG image with caption via Telegram Bot API `sendPhoto`, using the same
-    progressive timeout & exponential backoff retry logic as `send_telegram_message`.
-    """
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-    if not token or token == "your_telegram_bot_token_here":
-        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
-    if not chat_id or chat_id == "your_telegram_chat_id_here":
-        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
-
-    img_file = Path(image_path)
-    if not img_file.exists():
-        return False, f"Image file not found: {img_file}"
-
-    # Enforce Telegram's strict 1,024-character sendPhoto caption limit
-    safe_caption = caption if len(caption) <= 1024 else caption[:1021] + "..."
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
     form_data = {
         "chat_id": chat_id,
         "caption": safe_caption,
         "parse_mode": parse_mode,
     }
-
     last_error = "Unknown error"
     for attempt in range(1, max_retries + 1):
         timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
@@ -284,35 +307,82 @@ def send_telegram_photo(
                     timeout=(timeout, timeout),
                 )
             if resp.status_code == 200:
-                return True, f"Photo delivered (attempt {attempt}/{max_retries})."
+                logger.info("Telegram sendPhoto [%s] -> HTTP 200 OK (attempt %d/%d)", chat_id, attempt, max_retries)
+                return True, f"{chat_id}: Photo OK (HTTP 200, attempt {attempt}/{max_retries})"
 
+            desc = _telegram_error_description(resp)
             if resp.status_code == 429 or resp.status_code >= 500:
                 retry_after = 0.0
                 try:
                     retry_after = float(resp.json().get("parameters", {}).get("retry_after", 0))
                 except Exception:
                     pass
-                last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                last_error = f"HTTP {resp.status_code}: {desc}"
+                logger.warning("Telegram sendPhoto [%s] -> %s (retrying...)", chat_id, last_error)
                 if attempt < max_retries:
                     wait = max(retry_after, backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)])
-                    logger.warning("Telegram sendPhoto transient error (%s). Retrying in %.1fs...", last_error, wait)
                     time.sleep(wait)
                     continue
-                return False, last_error
+                logger.error("Telegram sendPhoto [%s] -> FAILED %s", chat_id, last_error)
+                return False, f"{chat_id}: {last_error}"
 
-            return False, f"HTTP {resp.status_code}: {resp.text[:240]}"
+            err = f"HTTP {resp.status_code}: {desc}"
+            logger.error("Telegram sendPhoto [%s] -> FAILED %s", chat_id, err)
+            return False, f"{chat_id}: {err}"
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt < max_retries:
                 wait = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
-                logger.warning("Telegram sendPhoto attempt %d/%d failed (%s). Retrying in %.1fs...", attempt, max_retries, last_error, wait)
+                logger.warning("Telegram sendPhoto [%s] attempt %d/%d failed (%s). Retrying in %.1fs...", chat_id, attempt, max_retries, last_error, wait)
                 time.sleep(wait)
                 continue
         except requests.exceptions.RequestException as exc:
-            return False, f"RequestException: {exc}"
+            err = f"RequestException: {exc}"
+            logger.error("Telegram sendPhoto [%s] -> FAILED %s", chat_id, err)
+            return False, f"{chat_id}: {err}"
 
-    return False, f"Failed after {max_retries} attempts: {last_error}"
+    logger.error("Telegram sendPhoto [%s] -> FAILED after %d attempts: %s", chat_id, max_retries, last_error)
+    return False, f"{chat_id}: Failed after {max_retries} attempts ({last_error})"
+
+
+def send_telegram_photo(
+    image_path: Path | str,
+    caption: str,
+    parse_mode: str = "HTML",
+    max_retries: int = 3,
+    timeouts: Tuple[int, ...] = (15, 25, 35),
+    backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+) -> Tuple[bool, str]:
+    """
+    Send a PNG image with caption via Telegram Bot API `sendPhoto` to one or more
+    comma-separated Chat IDs in TELEGRAM_CHAT_ID independently.
+    """
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_ids = _parse_telegram_chat_ids()
+
+    if not token or token == "your_telegram_bot_token_here":
+        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
+    if not chat_ids:
+        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
+
+    img_file = Path(image_path)
+    if not img_file.exists():
+        return False, f"Image file not found: {img_file}"
+
+    safe_caption = caption if len(caption) <= 1024 else caption[:1021] + "..."
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    delivered = 0
+    details: List[str] = []
+    for cid in chat_ids:
+        ok, detail = _send_single_telegram_photo(
+            url, cid, img_file, safe_caption, parse_mode, max_retries, timeouts, backoff_seconds
+        )
+        if ok:
+            delivered += 1
+        details.append(detail)
+
+    return (delivered > 0), f"Photo delivered {delivered}/{len(chat_ids)} | " + "; ".join(details)
 
 
 def generate_setup_chart(
