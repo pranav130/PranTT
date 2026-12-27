@@ -213,30 +213,58 @@ class ICTSMCStrategy(Strategy):
     rr_ratio: float = 2.0
     sl_buffer_pct: float = 0.001  # 0.10% cushion beyond structural extreme
     max_risk_pct: float = 0.05    # skip outlier stops > 5% away
+    skip_reasons: Dict[str, int] = {}
 
     def init(self) -> None:
         self.bull = self.I(lambda x: x, self.data.BullSignal, plot=False)
         self.bear = self.I(lambda x: x, self.data.BearSignal, plot=False)
-        self.stop_lvl = self.I(lambda x: x, self.data.StopLevel, plot=False)
+        self.stop_delta = self.I(lambda x: x, self.data.StopDeltaPct, plot=False)
+
+    def _record_skip(self, reason: str) -> None:
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
 
     def next(self) -> None:
+        has_bull = int(self.bull[-1]) == 1
+        has_bear = int(self.bear[-1]) == 1
+        if not has_bull and not has_bear:
+            return
+
         if self.position:
+            self._record_skip("already_in_position")
             return
 
         price = float(self.data.Close[-1])
-        sl_raw = float(self.stop_lvl[-1]) if not np.isnan(self.stop_lvl[-1]) else np.nan
+        delta_pct = float(self.stop_delta[-1]) if not np.isnan(self.stop_delta[-1]) else np.nan
+        if np.isnan(delta_pct):
+            self._record_skip("missing_stop_level")
+            return
 
-        if int(self.bull[-1]) == 1 and not np.isnan(sl_raw):
-            sl = sl_raw * (1.0 - self.sl_buffer_pct)
+        if has_bull:
+            if delta_pct <= 0:
+                self._record_skip("invalid_stop_distance")
+                return
+            sl = price * (1.0 - delta_pct) * (1.0 - self.sl_buffer_pct)
             risk = price - sl
-            if risk > 0 and (risk / price) <= self.max_risk_pct:
+            if risk <= 0:
+                self._record_skip("invalid_stop_distance")
+            elif (risk / price) > self.max_risk_pct:
+                self._record_skip(f"stop_exceeds_{int(self.max_risk_pct * 100)}pct_max_risk")
+            else:
                 tp = price + risk * self.rr_ratio
                 self.buy(sl=sl, tp=tp)
 
-        elif int(self.bear[-1]) == 1 and not np.isnan(sl_raw):
-            sl = sl_raw * (1.0 + self.sl_buffer_pct)
+        elif has_bear:
+            bear_pct = -delta_pct
+            if bear_pct <= 0:
+                self._record_skip("invalid_stop_distance")
+                return
+            sl = price * (1.0 + bear_pct) * (1.0 + self.sl_buffer_pct)
             risk = sl - price
-            if risk > 0 and (risk / price) <= self.max_risk_pct:
+            if risk <= 0:
+                self._record_skip("invalid_stop_distance")
+            elif (risk / price) > self.max_risk_pct:
+                self._record_skip(f"stop_exceeds_{int(self.max_risk_pct * 100)}pct_max_risk")
+            else:
                 tp = price - risk * self.rr_ratio
                 self.sell(sl=sl, tp=tp)
 
@@ -254,8 +282,8 @@ def run_smc_backtest(
     require_mss: bool = False,
     initial_cash: float = 10_000.0,
     commission: float = 0.0004,
-    ltf_bars: int = 800,
-    htf_bars: int = 400,
+    ltf_bars: int = 2400,
+    htf_bars: int = 600,
     market_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
@@ -289,13 +317,22 @@ def run_smc_backtest(
 
     total_signals = int(sig_df["BullSignal"].sum() + sig_df["BearSignal"].sum())
 
-    # Configure strategy parameters cleanly on a subclass to avoid mutating globals
+    # Dimensionless signed distance to stop so FractionalBacktest price scaling never corrupts risk math
+    sig_df = sig_df.copy()
+    sig_df["StopDeltaPct"] = (
+        (sig_df["Close"] - sig_df["StopLevel"]) / sig_df["Close"].replace(0, np.nan)
+    )
+
+    # Shared mutable dict so FractionalBacktest subclasses report back cleanly
+    skip_log: Dict[str, int] = {}
+
     class ConfiguredICTStrategy(ICTSMCStrategy):
         pass
 
     ConfiguredICTStrategy.rr_ratio = float(rr_ratio)
+    ConfiguredICTStrategy.skip_reasons = skip_log
 
-    bt_cls = FractionalBacktest if float(sig_df["Close"].max()) > float(initial_cash) else Backtest
+    bt_cls = FractionalBacktest if FractionalBacktest is not Backtest else Backtest
     bt = bt_cls(
         sig_df,
         ConfiguredICTStrategy,
@@ -319,11 +356,13 @@ def run_smc_backtest(
 
     return {
         "symbol": symbol.upper(),
+        "data_source": market_data.get("data_source", "unknown"),
         "mode": norm_mode,
         "htf_tf": htf_tf,
         "ltf_tf": ltf_tf,
         "bars_tested": int(len(sig_df)),
         "signals_detected": total_signals,
+        "skip_reasons": dict(skip_log),
         "return_pct": _safe_num("Return [%]"),
         "win_rate_pct": _safe_num("Win Rate [%]"),
         "profit_factor": _safe_num("Profit Factor"),

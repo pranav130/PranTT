@@ -40,6 +40,14 @@ OANDA_LIVE_BASE = "https://api-fxtrade.oanda.com"
 
 CRYPTO_SYMBOLS: List[str] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "PAXGUSDT"]
 
+# Fallback Yahoo Finance tickers when Binance Futures API is geo-blocked (e.g. Streamlit Cloud HTTP 451)
+CRYPTO_YFINANCE_MAP: Dict[str, str] = {
+    "BTCUSDT": "BTC-USD",
+    "ETHUSDT": "ETH-USD",
+    "SOLUSDT": "SOL-USD",
+    "PAXGUSDT": "PAXG-USD",
+}
+
 # Maps canonical display / user symbols -> (OANDA instrument, yfinance ticker)
 TRADFI_SYMBOL_MAP: Dict[str, Dict[str, str]] = {
     "GC=F": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold Futures (GC=F / XAU_USD)"},
@@ -413,14 +421,38 @@ def fetch_multi_timeframe(
     timeframes: Dict[str, pd.DataFrame] = {}
 
     if crypto:
+        binance_failures = 0
+        yf_crypto_ticker = CRYPTO_YFINANCE_MAP.get(
+            sym, f"{sym[:-4]}-USD" if sym.endswith("USDT") else sym
+        )
         for tf in BASE_TIMEFRAMES:
             try:
                 timeframes[tf] = fetch_binance_klines(sym, tf, limit=tf_limits[tf])
             except Exception as exc:
-                logger.warning("Binance fetch failed for %s %s: %s", sym, tf, exc)
-                errors[tf] = str(exc)
-                timeframes[tf] = _empty_ohlcv_df()
-        flow = fetch_binance_flow(sym) if include_flow else {}
+                binance_failures += 1
+                logger.warning(
+                    "Binance fetch failed for %s %s (%s); falling back to yfinance (%s).",
+                    sym, tf, exc, yf_crypto_ticker,
+                )
+                try:
+                    timeframes[tf] = fetch_yfinance_candles(
+                        yf_crypto_ticker, tf, limit=tf_limits[tf]
+                    )
+                    if data_source == "binance_futures":
+                        data_source = "binance+yfinance_fallback"
+                except Exception as yf_exc:
+                    errors[tf] = f"binance: {exc}; yfinance: {yf_exc}"
+                    timeframes[tf] = _empty_ohlcv_df()
+        if binance_failures == len(BASE_TIMEFRAMES):
+            data_source = "yfinance"
+        flow = fetch_binance_flow(sym) if (include_flow and data_source != "yfinance") else {
+            "symbol": sym,
+            "source": data_source,
+            "open_interest": None,
+            "funding_rate": None,
+            "funding_rate_pct": None,
+            "note": "Binance Futures API unavailable (e.g., geo-blocked on cloud host); showing yfinance OHLCV.",
+        }
     else:
         resolved = resolve_tradfi_symbol(sym)
         oanda_key = os.getenv("OANDA_API_KEY", "").strip()

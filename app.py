@@ -584,6 +584,13 @@ with tab_journal:
 
 with tab_backtest:
     st.markdown("### Backtest Lab (`backtesting.py`)")
+    _at = personal_stats["all_time"]
+    st.info(
+        f"**Note:** This lab runs a live `backtesting.py` simulation over recent 15m candles (up to 2,400 bars). "
+        f"Your verified historical baseline (**{personal_stats['total_trades']} trades | "
+        f"{_at['win_rate_pct']:.1f}% WR | {_at['net_r']:+.2f}R**) is in the "
+        f"**`📒 My Journal ({current_user_name})`** tab."
+    )
     b1, b2, b3, b4 = st.columns(4)
     with b1:
         bt_symbol = st.selectbox("Backtest Symbol", all_symbols, index=0, key="bt_sym")
@@ -625,6 +632,15 @@ with tab_backtest:
             m3.metric("Max Drawdown", f"{bt_res['max_drawdown_pct']}%")
             m4.metric("Total Return", f"{bt_res['return_pct']}%")
             m5.metric("Trades / Signals", f"{bt_res['num_trades']} / {bt_res['signals_detected']}")
+
+            st.caption(
+                f"Source: `{bt_res.get('data_source', 'unknown')}` | "
+                f"Bars tested: `{bt_res.get('bars_tested', 0)}` (`{bt_res.get('ltf_tf', '15m')}`)"
+            )
+            skip_reasons = bt_res.get("skip_reasons") or {}
+            if skip_reasons:
+                reason_str = ", ".join(f"{k}: {v}" for k, v in skip_reasons.items())
+                st.warning(f"Skipped signal(s) — {reason_str}")
 
             eq = bt_res.get("equity_curve")
             if eq is not None and not eq.empty:
