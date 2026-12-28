@@ -507,7 +507,7 @@ with tab_live:
             if confirmed_tfs:
                 s3 = f"PASS: Confirmation displacement detected on {', '.join(confirmed_tfs)}."
             else:
-                s3 = f"PENDING: Waiting for {'10m/15m' if mode == 'INTRADAY' else '1H'} displacement out of OB."
+                s3 = f"PENDING: Waiting for {'10m/15m' if mode == 'INTRADAY' else '1H'} displacement or MSS out of OB."
 
             targets = model_state.get("target_liquidity", [])
             if targets:
@@ -519,7 +519,7 @@ with tab_live:
         for idx_step, (title, raw) in enumerate([
             ("Step 1 — HTF Bias", s1),
             (f"Step 2 — {'1H' if mode == 'INTRADAY' else '4H'} OB & Displacement", s2),
-            (f"Step 3 — {'10m/15m' if mode == 'INTRADAY' else '1H Displacement'} Trigger", s3),
+            (f"Step 3 — {'10m/15m' if mode == 'INTRADAY' else '1H'} Displacement / MSS", s3),
             ("Step 4 — Liquidity / POI Target", s4),
         ], start=1):
             st.markdown(
