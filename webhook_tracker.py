@@ -201,10 +201,32 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 execution_status TEXT DEFAULT 'UNLOGGED',
                 discipline_tag TEXT DEFAULT 'UNAUDITED',
                 actual_r REAL,
+                source TEXT DEFAULT 'LIVE',
                 UNIQUE(signal_id, user_id)
             )
             """
         )
+
+        # Safe additive migration on `user_trades` preserving all existing rows
+        ut_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(user_trades)").fetchall()
+        }
+        added_source_col = False
+        if "source" not in ut_cols:
+            conn.execute("ALTER TABLE user_trades ADD COLUMN source TEXT DEFAULT 'LIVE'")
+            added_source_col = True
+            logger.info("Migrated user_trades table: added column 'source'")
+
+        # Mark the 112 pre-existing migrated backtest rows (id 1..142) as 'BACKTEST'
+        if added_source_col:
+            conn.execute(
+                """
+                UPDATE user_trades
+                SET source = 'BACKTEST'
+                WHERE signal_id IS NOT NULL AND signal_id <= 142
+                """
+            )
 
         # Migrate historical rows from `trades` into `user_trades` ONLY for primary TELEGRAM_CHAT_ID
         primary_uid = alert_worker.get_primary_user_id()
@@ -218,17 +240,29 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 """
                 INSERT OR IGNORE INTO user_trades (
                     signal_id, user_id, user_name, timestamp, symbol, setup, tier,
-                    side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r
+                    side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r, source
                 )
                 SELECT
                     id, ?, ?, timestamp, symbol, setup, tier,
                     side, entry, sl, tp, rr, status,
                     COALESCE(execution_status, 'EXECUTED'),
                     COALESCE(discipline_tag, 'UNAUDITED'),
-                    actual_r
+                    actual_r,
+                    CASE WHEN id <= 142 THEN 'BACKTEST' ELSE 'LIVE' END
                 FROM trades
                 """,
                 (primary_uid, primary_name),
+            )
+            # Ensure pre-existing migrated baseline rows are tagged BACKTEST
+            conn.execute(
+                """
+                UPDATE user_trades
+                SET source = 'BACKTEST'
+                WHERE signal_id IS NOT NULL
+                  AND signal_id <= 142
+                  AND (source IS NULL OR source = '' OR source = 'LIVE')
+                  AND execution_status = 'EXECUTED'
+                """
             )
 
 
@@ -488,60 +522,69 @@ def ensure_user_trade_row(
     ).fetchone()
 
 
-def get_user_stats(conn: sqlite3.Connection, user_id: str) -> Dict[str, Any]:
-    """Compute strictly isolated performance & discipline stats for a single `user_id`."""
-    uid = str(user_id)
-    uname = get_user_name(conn, uid)
+def _compute_user_stats_bucket(
+    conn: sqlite3.Connection,
+    uid: str,
+    source: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute performance & discipline stats for `uid`, optionally filtered by `source` ('LIVE' | 'BACKTEST')."""
+    src_clause = " AND COALESCE(source, 'LIVE') = ?" if source else ""
+    base_params: tuple[Any, ...] = (uid, source) if source else (uid,)
+
     all_rows = conn.execute(
-        """
+        f"""
         SELECT status, rr, actual_r FROM user_trades
-        WHERE user_id = ? AND status IN ('WIN', 'LOSS', 'BE')
+        WHERE user_id = ? AND status IN ('WIN', 'LOSS', 'BE'){src_clause}
         """,
-        (uid,),
+        base_params,
     ).fetchall()
     d90_rows = conn.execute(
-        """
+        f"""
         SELECT status, rr, actual_r FROM user_trades
         WHERE user_id = ?
           AND status IN ('WIN', 'LOSS', 'BE')
-          AND datetime(timestamp) >= datetime('now', '-90 days')
+          AND datetime(timestamp) >= datetime('now', '-90 days'){src_clause}
         """,
-        (uid,),
+        base_params,
     ).fetchall()
     followed_rows = conn.execute(
-        """
+        f"""
         SELECT status, rr, actual_r FROM user_trades
         WHERE user_id = ?
           AND discipline_tag = 'RULE_FOLLOWED'
-          AND status IN ('WIN', 'LOSS', 'BE')
+          AND status IN ('WIN', 'LOSS', 'BE'){src_clause}
         """,
-        (uid,),
+        base_params,
     ).fetchall()
     broken_rows = conn.execute(
-        """
+        f"""
         SELECT status, rr, actual_r FROM user_trades
         WHERE user_id = ?
           AND discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL')
-          AND status IN ('WIN', 'LOSS', 'BE')
+          AND status IN ('WIN', 'LOSS', 'BE'){src_clause}
         """,
-        (uid,),
+        base_params,
     ).fetchall()
     skip_row = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ? AND discipline_tag = 'EMOTIONAL_SKIP'",
-        (uid,),
+        f"""
+        SELECT COUNT(*) AS cnt FROM user_trades
+        WHERE user_id = ? AND discipline_tag = 'EMOTIONAL_SKIP'{src_clause}
+        """,
+        base_params,
     ).fetchone()
     total_cnt = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ?",
-        (uid,),
+        f"SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ?{src_clause}",
+        base_params,
     ).fetchone()["cnt"]
     open_cnt = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ? AND (status = 'OPEN' OR execution_status = 'UNLOGGED')",
-        (uid,),
+        f"""
+        SELECT COUNT(*) AS cnt FROM user_trades
+        WHERE user_id = ? AND (status = 'OPEN' OR execution_status = 'UNLOGGED'){src_clause}
+        """,
+        base_params,
     ).fetchone()["cnt"]
 
     return {
-        "user_id": uid,
-        "user_name": uname,
         "total_trades": int(total_cnt),
         "open_trades": int(open_cnt),
         "all_time": _bucket_from_rows(all_rows),
@@ -554,15 +597,46 @@ def get_user_stats(conn: sqlite3.Connection, user_id: str) -> Dict[str, Any]:
     }
 
 
+def get_user_stats(
+    conn: sqlite3.Connection,
+    user_id: str,
+    source: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Compute strictly isolated performance & discipline stats for a single `user_id`.
+    When `source` is provided ('LIVE' or 'BACKTEST'), top-level fields reflect that filter;
+    `live` and `backtest` sub-buckets are always included for separated reporting.
+    """
+    uid = str(user_id)
+    uname = get_user_name(conn, uid)
+    live_bucket = _compute_user_stats_bucket(conn, uid, source="LIVE")
+    backtest_bucket = _compute_user_stats_bucket(conn, uid, source="BACKTEST")
+    if source == "LIVE":
+        top = live_bucket
+    elif source == "BACKTEST":
+        top = backtest_bucket
+    else:
+        top = _compute_user_stats_bucket(conn, uid, source=None)
+
+    return {
+        "user_id": uid,
+        "user_name": uname,
+        "source_filter": source or "ALL",
+        "total_trades": top["total_trades"],
+        "open_trades": top["open_trades"],
+        "all_time": top["all_time"],
+        "last_90d": top["last_90d"],
+        "discipline": top["discipline"],
+        "live": live_bucket,
+        "backtest": backtest_bucket,
+    }
+
+
 def format_stats_telegram_message(stats_data: Dict[str, Any]) -> str:
-    """Format dual win-rate & discipline breakdown for Telegram `/stats` replies."""
-    at = stats_data["all_time"]
-    d90 = stats_data["last_90d"]
-    disc = stats_data["discipline"]
-    rf = disc["rule_followed"]
-    rb = disc["rule_broken"]
-    skips = disc["emotional_skips"]
+    """Format separated Live Logged Performance vs. Historical Backtest Baseline for Telegram `/stats`."""
     who = f" — {html.escape(str(stats_data['user_name']))}" if stats_data.get("user_name") else ""
+    live = stats_data.get("live") or stats_data
+    bt = stats_data.get("backtest")
 
     def _fmt(b: Dict[str, Any]) -> str:
         if b["total"] == 0 and b.get("be", 0) == 0:
@@ -570,18 +644,36 @@ def format_stats_telegram_message(stats_data: Dict[str, Any]) -> str:
         sign = "+" if b["net_r"] >= 0 else ""
         return f"{b['win_rate_pct']:.1f}% ({b['wins']}W/{b['losses']}L/{b.get('be', 0)}BE) | Net R: {sign}{b['net_r']:.2f}R"
 
-    return (
-        f"<b>📊 XAUUSD PERFORMANCE &amp; DISCIPLINE STATS{who}</b>\n"
-        f"Updated: <code>{html.escape(alert_worker.format_ist())}</code>\n"
-        f"Total Trades: <code>{stats_data['total_trades']}</code> | Open/Unlogged: <code>{stats_data['open_trades']}</code>\n\n"
-        "<b>Performance Windows</b>\n"
-        f"• All-Time: <code>{html.escape(_fmt(at))}</code>\n"
-        f"• Last 90d: <code>{html.escape(_fmt(d90))}</code>\n\n"
-        "<b>Discipline Audit (Side-by-Side)</b>\n"
-        f"• ✅ Rule-Followed: <code>{html.escape(_fmt(rf))}</code>\n"
-        f"• ⚠️ Rule-Broken:   <code>{html.escape(_fmt(rb))}</code>\n"
-        f"• 🚫 Emotional Skips: <code>{skips}</code>"
-    )
+    live_at = live["all_time"]
+    live_d90 = live["last_90d"]
+    live_disc = live["discipline"]
+    rf = live_disc["rule_followed"]
+    rb = live_disc["rule_broken"]
+    skips = live_disc["emotional_skips"]
+
+    lines = [
+        f"<b>📊 XAUUSD PERFORMANCE &amp; DISCIPLINE STATS{who}</b>",
+        f"Updated: <code>{html.escape(alert_worker.format_ist())}</code>",
+        "",
+        f"<b>🟢 Live Logged Performance</b> (<code>{live['total_trades']}</code> trades | <code>{live['open_trades']}</code> open/unlogged)",
+        f"• All-Time: <code>{html.escape(_fmt(live_at))}</code>",
+        f"• Last 90d: <code>{html.escape(_fmt(live_d90))}</code>",
+        "",
+        "<b>Discipline Audit (Live Only)</b>",
+        f"• ✅ Rule-Followed: <code>{html.escape(_fmt(rf))}</code>",
+        f"• ⚠️ Rule-Broken:   <code>{html.escape(_fmt(rb))}</code>",
+        f"• 🚫 Emotional Skips: <code>{skips}</code>",
+    ]
+
+    if bt and bt.get("total_trades", 0) > 0:
+        lines.extend([
+            "",
+            f"<b>📚 Historical Baseline (Backtest)</b> (<code>{bt['total_trades']}</code> trades)",
+            f"• All-Time: <code>{html.escape(_fmt(bt['all_time']))}</code>",
+            f"• Last 90d: <code>{html.escape(_fmt(bt['last_90d']))}</code>",
+        ])
+
+    return "\n".join(lines)
 
 
 OUTCOME_LABELS = {
@@ -1018,9 +1110,9 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                     """
                     INSERT OR IGNORE INTO user_trades (
                         signal_id, user_id, user_name, timestamp, symbol, setup, tier,
-                        side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r
+                        side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r, source
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE')
                     """,
                     (
                         trade_id, u["user_id"], u["user_name"], ts, symbol,

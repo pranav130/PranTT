@@ -345,7 +345,8 @@ with webhook_tracker.get_db() as _conn:
     personal_trade_rows = _conn.execute(
         """
         SELECT signal_id, timestamp, symbol, setup, tier, side, entry, sl, tp, rr,
-               status, execution_status, discipline_tag, actual_r
+               status, execution_status, discipline_tag, actual_r,
+               COALESCE(source, 'LIVE') AS source
         FROM user_trades
         WHERE user_id = ?
         ORDER BY COALESCE(signal_id, id) DESC, id DESC
@@ -557,24 +558,47 @@ with tab_journal:
     st.markdown(f"### Personal Trade Journal & Discipline — `{current_user_name}`")
     st.caption(f"Strictly isolated view for Telegram ID `{current_user_id}` (`user_trades`).")
 
-    at_b = personal_stats["all_time"]
-    d90_b = personal_stats["last_90d"]
-    rf_b = personal_stats["discipline"]["rule_followed"]
-    rb_b = personal_stats["discipline"]["rule_broken"]
-    emo_skips = personal_stats["discipline"]["emotional_skips"]
+    bt_count = personal_stats.get("backtest", {}).get("total_trades", 0)
+    journal_filter = st.radio(
+        "Trade Source Filter",
+        ["Live Logged Trades Only", f"Include Historical Backtest ({bt_count})"],
+        index=0,
+        horizontal=True,
+        key=f"journal_source_filter_{current_user_id}",
+    )
+    live_only = journal_filter == "Live Logged Trades Only"
+    view_stats = personal_stats["live"] if live_only else personal_stats
+
+    at_b = view_stats["all_time"]
+    d90_b = view_stats["last_90d"]
+    rf_b = view_stats["discipline"]["rule_followed"]
+    rb_b = view_stats["discipline"]["rule_broken"]
+    emo_skips = view_stats["discipline"]["emotional_skips"]
 
     pm1, pm2, pm3, pm4, pm5 = st.columns(5)
-    pm1.metric("All-Time WR / Net R", f"{at_b['win_rate_pct']:.1f}%", f"{at_b['net_r']:+.2f}R")
-    pm2.metric("Last 90d WR / Net R", f"{d90_b['win_rate_pct']:.1f}%", f"{d90_b['net_r']:+.2f}R")
-    pm3.metric("Rule-Followed WR", f"{rf_b['win_rate_pct']:.1f}%", f"{rf_b['net_r']:+.2f}R")
-    pm4.metric("Rule-Broken WR", f"{rb_b['win_rate_pct']:.1f}%", f"{rb_b['net_r']:+.2f}R")
-    pm5.metric("Emotional Skips", f"{emo_skips}", f"{personal_stats['open_trades']} open/unlogged")
+    pm1.metric("Total Trades", f"{view_stats['total_trades']}", f"{view_stats['open_trades']} open/unlogged")
+    pm2.metric("Win Rate / Net R", f"{at_b['win_rate_pct']:.1f}%", f"{at_b['net_r']:+.2f}R")
+    pm3.metric("Last 90d WR", f"{d90_b['win_rate_pct']:.1f}%", f"{d90_b['net_r']:+.2f}R")
+    pm4.metric("Rule-Followed vs Broken", f"{rf_b['win_rate_pct']:.1f}% / {rb_b['win_rate_pct']:.1f}%", f"{rf_b['net_r']:+.1f}R vs {rb_b['net_r']:+.1f}R")
+    pm5.metric("Emotional Skips", f"{emo_skips}", "LIVE only" if live_only else "ALL rows")
 
-    if personal_trades:
-        j_df = pd.DataFrame(personal_trades)
+    filtered_trades = (
+        [t for t in personal_trades if str(t.get("source") or "LIVE").upper() == "LIVE"]
+        if live_only
+        else personal_trades
+    )
+
+    if filtered_trades:
+        j_df = pd.DataFrame(filtered_trades)
         if "timestamp" in j_df.columns:
             j_df["timestamp"] = j_df["timestamp"].apply(_to_ist_str)
         st.dataframe(j_df, use_container_width=True, hide_index=True)
+    elif live_only:
+        st.info(
+            f"No **live** trades logged yet for **{current_user_name}**. "
+            "Tap buttons on incoming Telegram alerts (or send `/log`) to record live trades, "
+            f"or switch to **Include Historical Backtest ({bt_count})** above to inspect the baseline."
+        )
     else:
         st.info(
             f"No personal trades logged yet for **{current_user_name}**. "
