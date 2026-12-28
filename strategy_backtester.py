@@ -33,7 +33,7 @@ from smc_detector import (
 
 PROJECT_DIR = Path(__file__).resolve().parent
 WATCHLIST_PATH = PROJECT_DIR / "watchlist.json"
-DEFAULT_WATCHLIST = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "GC=F", "NQ=F"]
+DEFAULT_WATCHLIST = ["BTCUSDT", "ETHUSDT", "XAU_USD"]
 
 
 # ------------------------------------------------------------------------------

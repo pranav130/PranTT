@@ -367,7 +367,7 @@ st.markdown(
 )
 
 watchlist = strategy_backtester.load_watchlist()
-all_symbols = list(dict.fromkeys(watchlist + data_fetcher.SUPPORTED_SYMBOLS))
+all_symbols = list(dict.fromkeys(watchlist)) if watchlist else list(data_fetcher.SUPPORTED_SYMBOLS)
 
 c1, c2, c3, c4 = st.columns([2.2, 3.2, 1.5, 1.6])
 with c1:

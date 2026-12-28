@@ -38,7 +38,7 @@ BINANCE_FAPI_BASE = "https://fapi.binance.com"
 OANDA_PRACTICE_BASE = "https://api-fxpractice.oanda.com"
 OANDA_LIVE_BASE = "https://api-fxtrade.oanda.com"
 
-CRYPTO_SYMBOLS: List[str] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "PAXGUSDT"]
+CRYPTO_SYMBOLS: List[str] = ["BTCUSDT", "ETHUSDT"]
 
 # Fallback Yahoo Finance tickers when Binance Futures API is geo-blocked (e.g. Streamlit Cloud HTTP 451)
 CRYPTO_YFINANCE_MAP: Dict[str, str] = {
@@ -60,7 +60,7 @@ TRADFI_SYMBOL_MAP: Dict[str, Dict[str, str]] = {
     "SPX500_USD": {"oanda": "SPX500_USD", "yfinance": "ES=F", "label": "S&P 500 (SPX500_USD / ES=F)"},
 }
 
-TRADFI_SYMBOLS: List[str] = ["GC=F", "NQ=F", "YM=F", "ES=F"]
+TRADFI_SYMBOLS: List[str] = ["XAU_USD"]
 SUPPORTED_SYMBOLS: List[str] = CRYPTO_SYMBOLS + TRADFI_SYMBOLS
 
 BASE_TIMEFRAMES: List[str] = ["1w", "1d", "4h", "1h", "15m", "5m"]
