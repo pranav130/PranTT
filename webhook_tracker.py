@@ -25,9 +25,12 @@ Run locally:
 from __future__ import annotations
 
 import html
+import hmac
 import logging
 import os
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +44,7 @@ from pydantic import BaseModel, Field
 import ai_engine
 import alert_worker
 import data_fetcher
+import shadow_logger
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,12 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DB_PATH = PROJECT_DIR / "xauusd_trades.db"
 IST = ZoneInfo("Asia/Kolkata")
 SESSION_ORDER = ("Asian", "London", "New York", "Off-Hours / Rollover")
+
+DEFAULT_SCAN_SECRET_KEY = "ict-smc-scan-7f9c2a8b"
+SCAN_COOLDOWN_SECONDS = 60.0
+_scan_lock = threading.Lock()
+_scan_running = False
+_last_scan_started_ts = 0.0
 
 
 def classify_model(setup: str) -> str:
@@ -1051,6 +1061,50 @@ def weekly_audit(notify: bool = True) -> Dict[str, Any]:
     return alert_worker.run_weekly_audit(db_path=DB_PATH, notify=notify)
 
 
+@app.get("/run-scan")
+@app.post("/run-scan")
+def run_scan(key: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Trigger `alert_worker.run_scan_once()` in a background thread so external
+    schedulers (e.g. cron-job.org) receive an immediate 200 OK without timing out.
+    Protected by `?key=` checked against `SCAN_SECRET_KEY`.
+    """
+    expected_key = os.getenv("SCAN_SECRET_KEY", "").strip() or DEFAULT_SCAN_SECRET_KEY
+    if not key or not hmac.compare_digest(key.strip(), expected_key):
+        raise HTTPException(status_code=403, detail="Forbidden: invalid or missing scan key.")
+
+    global _scan_running, _last_scan_started_ts
+    now_mono = time.monotonic()
+    with _scan_lock:
+        if _scan_running:
+            return {
+                "status": "scan_already_running",
+                "cooldown_seconds": int(SCAN_COOLDOWN_SECONDS),
+            }
+        elapsed = now_mono - _last_scan_started_ts
+        if _last_scan_started_ts > 0.0 and elapsed < SCAN_COOLDOWN_SECONDS:
+            return {
+                "status": "cooldown_active",
+                "retry_after_seconds": int(max(1, SCAN_COOLDOWN_SECONDS - elapsed)),
+            }
+        _scan_running = True
+        _last_scan_started_ts = now_mono
+
+    def _bg_scan() -> None:
+        global _scan_running
+        try:
+            summary = alert_worker.run_scan_once()
+            logger.info("Scheduled /run-scan complete: %s", summary)
+        except Exception as exc:
+            logger.exception("Scheduled /run-scan failed: %s", exc)
+        finally:
+            with _scan_lock:
+                _scan_running = False
+
+    threading.Thread(target=_bg_scan, name="ict-smc-run-scan", daemon=True).start()
+    return {"status": "scan_started"}
+
+
 @app.post("/tv-webhook")
 def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
     init_db()
@@ -1201,6 +1255,12 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         bar_high = float(payload.high)
         bar_low = float(payload.low)
         closed_trades: List[Dict[str, Any]] = []
+
+        # Silent background evaluation of shadow 1H continuation OBs (no alerts/UI)
+        try:
+            shadow_logger.evaluate_shadow_obs(symbol, bar_high, bar_low, db_path=DB_PATH)
+        except Exception as shadow_exc:
+            logger.debug("Shadow OB eval skipped for %s: %s", symbol, shadow_exc)
 
         with get_db() as conn:
             open_rows = conn.execute(
