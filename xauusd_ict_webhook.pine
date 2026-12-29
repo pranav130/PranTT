@@ -188,9 +188,13 @@ f_auto_htf_bias() =>
 
 autoDailyBias  = request.security(syminfo.tickerid, "D", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
 autoWeeklyBias = request.security(syminfo.tickerid, "W", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
+auto4hBias     = request.security(syminfo.tickerid, "240", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
+auto1hBias     = request.security(syminfo.tickerid, "60", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
 
 string autoDailyBiasStr  = autoDailyBias == 1 ? "Bullish" : (autoDailyBias == -1 ? "Bearish" : "None")
 string autoWeeklyBiasStr = autoWeeklyBias == 1 ? "Bullish" : (autoWeeklyBias == -1 ? "Bearish" : "None")
+string bias4hStr         = auto4hBias == 1 ? "Bullish" : (auto4hBias == -1 ? "Bearish" : "Neutral")
+string bias1hStr         = auto1hBias == 1 ? "Bullish" : (auto1hBias == -1 ? "Bearish" : "Neutral")
 
 string dailyBias  = dailyBiasInput == "Auto" ? autoDailyBiasStr : dailyBiasInput
 string weeklyBias = weeklyBiasInput == "Auto" ? autoWeeklyBiasStr : weeklyBiasInput
@@ -542,10 +546,12 @@ plot(showVisuals ? plot1hB : na, "Daily 1H OB Bottom", color=color.new(color.ora
 plot(showVisuals ? plot4hT : na, "Weekly 4H OB Top", color=color.new(color.purple, 30), linewidth=1, style=plot.style_linebr)
 plot(showVisuals ? plot4hB : na, "Weekly 4H OB Bottom", color=color.new(color.purple, 30), linewidth=1, style=plot.style_linebr)
 
-var table biasTbl = table.new(position.top_right, 2, 4, bgcolor=color.new(#0b0f19, 15), border_width=1, border_color=color.new(color.gray, 60))
+var table biasTbl = table.new(position.top_right, 2, 6, bgcolor=color.new(#0b0f19, 15), border_width=1, border_color=color.new(color.gray, 60))
 if barstate.islast and showVisuals
-    color dCol = dailyBias == "Bullish" ? color.green : (dailyBias == "Bearish" ? color.red : color.gray)
-    color wCol = weeklyBias == "Bullish" ? color.green : (weeklyBias == "Bearish" ? color.red : color.gray)
+    color dCol  = dailyBias == "Bullish" ? color.green : (dailyBias == "Bearish" ? color.red : color.gray)
+    color wCol  = weeklyBias == "Bullish" ? color.green : (weeklyBias == "Bearish" ? color.red : color.gray)
+    color h4Col = bias4hStr == "Bullish" ? color.green : (bias4hStr == "Bearish" ? color.red : color.gray)
+    color h1Col = bias1hStr == "Bullish" ? color.green : (bias1hStr == "Bearish" ? color.red : color.gray)
     string dLabel = (dailyBiasInput == "Auto" ? "Auto: " : "Manual: ") + dailyBias
     string wLabel = (weeklyBiasInput == "Auto" ? "Auto: " : "Manual: ") + weeklyBias
     string obCounts = "1H(" + str.tostring(array.size(ob1hBullTimes) + array.size(ob1hBearTimes)) + ") / 4H(" + str.tostring(array.size(ob4hBullTimes) + array.size(ob4hBearTimes)) + ")"
@@ -555,5 +561,9 @@ if barstate.islast and showVisuals
     table.cell(biasTbl, 1, 1, dLabel, text_color=dCol, text_size=size.small)
     table.cell(biasTbl, 0, 2, "Effective Weekly Bias", text_color=color.silver, text_size=size.small)
     table.cell(biasTbl, 1, 2, wLabel, text_color=wCol, text_size=size.small)
-    table.cell(biasTbl, 0, 3, "Active OBs", text_color=color.silver, text_size=size.small)
-    table.cell(biasTbl, 1, 3, obCounts, text_color=color.aqua, text_size=size.small)
+    table.cell(biasTbl, 0, 3, "4H Bias", text_color=color.silver, text_size=size.small)
+    table.cell(biasTbl, 1, 3, bias4hStr, text_color=h4Col, text_size=size.small)
+    table.cell(biasTbl, 0, 4, "1H Bias", text_color=color.silver, text_size=size.small)
+    table.cell(biasTbl, 1, 4, bias1hStr, text_color=h1Col, text_size=size.small)
+    table.cell(biasTbl, 0, 5, "Active OBs", text_color=color.silver, text_size=size.small)
+    table.cell(biasTbl, 1, 5, obCounts, text_color=color.aqua, text_size=size.small)
