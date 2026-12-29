@@ -35,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from data_fetcher import fetch_multi_timeframe
+import shadow_logger
 
 # ------------------------------------------------------------------------------
 # Configuration Defaults
@@ -486,11 +487,44 @@ def detect_displacement_and_fvg(
 # 3. Order Blocks (Last Opposite Candle Before Displacement + FVG)
 # ------------------------------------------------------------------------------
 
+def _ob_has_prior_swing_sweep(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    ob_idx: int,
+    d_idx: int,
+    direction: str,
+    swing_highs: List[Dict[str, Any]],
+    swing_lows: List[Dict[str, Any]],
+    window_back: int = 2,
+) -> bool:
+    """
+    Read-only Origin OB check for shadow continuation logging:
+    Returns True if the OB window [ob_idx - window_back .. d_idx] swept any
+    prior 3-candle fractal swing low (BULLISH) or swing high (BEARISH).
+    Does NOT alter live OB detection or filtering.
+    """
+    start_w = max(0, ob_idx - window_back)
+    end_w = min(len(highs) - 1, d_idx)
+    if direction == "BULLISH":
+        prior_lows = [sl["price"] for sl in swing_lows if sl["index"] < start_w]
+        if not prior_lows:
+            return False
+        window_low = float(np.min(lows[start_w : end_w + 1]))
+        return any(window_low < lvl for lvl in prior_lows)
+    else:
+        prior_highs = [sh["price"] for sh in swing_highs if sh["index"] < start_w]
+        if not prior_highs:
+            return False
+        window_high = float(np.max(highs[start_w : end_w + 1]))
+        return any(window_high > lvl for lvl in prior_highs)
+
+
 def detect_order_blocks(
     df: pd.DataFrame,
     timeframe: str = "",
     disp_fvg_result: Optional[Dict[str, Any]] = None,
     tap_lookback: int = 10,
+    symbol: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Identify the last opposite-colored candle immediately preceding a confirmed
@@ -525,6 +559,13 @@ def detect_order_blocks(
     obs: List[Dict[str, Any]] = []
     seen_ob_indices = set()
 
+    # Precompute fractal swings once for silent 1H continuation OB shadow logging
+    shadow_swing_highs: List[Dict[str, Any]] = []
+    shadow_swing_lows: List[Dict[str, Any]] = []
+    log_shadow_1h = bool(symbol and str(timeframe).lower() == "1h")
+    if log_shadow_1h:
+        shadow_swing_highs, shadow_swing_lows = _find_fractal_pivots(df)
+
     for disp in displacements:
         d_idx = disp["index"]
         direction = disp["direction"]
@@ -558,6 +599,27 @@ def detect_order_blocks(
         ob_top = float(highs[ob_idx])
         ob_bottom = float(lows[ob_idx])
         mean_threshold = (ob_top + ob_bottom) / 2.0
+
+        # Silent shadow-logger hook: 1H OB with opposing candle + displacement/FVG
+        # that lacks a prior swing sweep (mid-leg continuation candle).
+        # Strictly read-only — does NOT filter or modify live `obs`.
+        if log_shadow_1h:
+            try:
+                is_origin_ob = _ob_has_prior_swing_sweep(
+                    highs, lows, ob_idx, d_idx, direction,
+                    shadow_swing_highs, shadow_swing_lows,
+                )
+                if not is_origin_ob:
+                    shadow_logger.log_shadow_continuation_ob(
+                        symbol=symbol,  # type: ignore[arg-type]
+                        timeframe="1h",
+                        direction=direction,
+                        ob_top=ob_top,
+                        ob_bottom=ob_bottom,
+                        formed_at=idx[ob_idx],
+                    )
+            except Exception:
+                pass
 
         # Active check: NO candle after the displacement leg has CLOSED past the distal edge
         distal_edge = ob_bottom if direction == "BULLISH" else ob_top
@@ -876,7 +938,11 @@ def _select_intermediate_ob(
 ) -> Optional[Dict[str, Any]]:
     """
     Pick the highest-priority active intermediate OB (`1h` for Intraday, `4h` for Swing).
-    Prefer one aligned with HTF bias that is currently tapped or closest to price.
+
+    Strict directional lock (Step 1 -> Step 2):
+    - When `htf_bias` is `BULLISH`, ONLY return an active `BULLISH` OB (ignore all Bearish OBs).
+    - When `htf_bias` is `BEARISH`, ONLY return an active `BEARISH` OB (ignore all Bullish OBs).
+    - If no aligned active OB exists, return `None` rather than falling back to an opposing OB.
     """
     active = [ob for ob in obs if ob["status"] == "ACTIVE"]
     if not active:
@@ -884,10 +950,18 @@ def _select_intermediate_ob(
 
     if htf_bias in ("BULLISH", "BEARISH"):
         aligned = [ob for ob in active if ob["direction"] == htf_bias]
-        if aligned:
-            return aligned[0]
+        if not aligned:
+            return None
+        aligned.sort(
+            key=lambda x: (
+                not x.get("is_price_inside_ob", False),
+                not x.get("recently_tapped", False),
+                x["distance_pct"] if x.get("distance_pct") is not None else 999.0,
+            )
+        )
+        return aligned[0]
 
-    # Fallback to nearest tapped OB, else nearest active OB
+    # When HTF bias is NEUTRAL or CONFLICTING, return nearest tapped/active OB for context only.
     tapped = [ob for ob in active if ob["is_price_inside_ob"] or ob["recently_tapped"]]
     return tapped[0] if tapped else active[0]
 
@@ -899,60 +973,72 @@ def _pick_target_liquidity(
     liquidity: Dict[str, Any],
     tf_obs: Dict[str, List[Dict[str, Any]]],
 ) -> List[Dict[str, Any]]:
-    """Return nearest opposing unmitigated liquidity levels / POIs for Take-Profit."""
+    """
+    Return nearest directionally aligned unmitigated liquidity levels / POIs for Take-Profit:
+    - BULLISH: ONLY upside targets above current_price (PDH, PWH, EQH, BSL, opposing Bearish OBs).
+    - BEARISH: ONLY downside targets below current_price (PDL, PWL, EQL, SSL, opposing Bullish OBs).
+    """
     targets: List[Dict[str, Any]] = []
     if direction not in ("BULLISH", "BEARISH"):
         return targets
 
     is_bull = direction == "BULLISH"
+    eq_kind = "EQH" if is_bull else "EQL"
+    opp_dir = "BEARISH" if is_bull else "BULLISH"
+
+    def _is_valid_side(price: Any) -> bool:
+        if price is None:
+            return False
+        p = float(price)
+        return (p > current_price) if is_bull else (p < current_price)
 
     if mode == "INTRADAY":
-        key_level = liquidity.get("pdh") if is_bull else liquidity.get("pdl")
-        if key_level and key_level["price"] is not None:
-            if (is_bull and key_level["price"] > current_price) or (
-                not is_bull and key_level["price"] < current_price
-            ):
-                targets.append({
-                    "source": key_level["label"],
-                    "price": key_level["price"],
-                    "type": "DAILY_LIQUIDITY",
-                })
+        daily_key = liquidity.get("pdh") if is_bull else liquidity.get("pdl")
+        if daily_key and _is_valid_side(daily_key.get("price")):
+            targets.append({
+                "source": daily_key["label"],
+                "price": daily_key["price"],
+                "type": "DAILY_LIQUIDITY",
+            })
+        weekly_key = liquidity.get("pwh") if is_bull else liquidity.get("pwl")
+        if weekly_key and _is_valid_side(weekly_key.get("price")):
+            targets.append({
+                "source": weekly_key["label"],
+                "price": weekly_key["price"],
+                "type": "WEEKLY_LIQUIDITY",
+            })
         pool_key = "bsl_highs" if is_bull else "ssl_lows"
         for p in liquidity.get("pools", {}).get("1d", {}).get(pool_key, []):
-            if (is_bull and p["price"] > current_price) or (not is_bull and p["price"] < current_price):
+            if _is_valid_side(p.get("price")):
                 targets.append({"source": f"1d_{p['type']}", "price": p["price"], "type": "DAILY_POOL"})
-        eq_kind = "EQH" if is_bull else "EQL"
         for eq in liquidity.get("equal_levels", []):
-            if eq["timeframe"] in ("1d", "4h") and eq["type"] == eq_kind:
-                if (is_bull and eq["price"] > current_price) or (not is_bull and eq["price"] < current_price):
-                    targets.append({"source": f"{eq['timeframe']}_{eq_kind}", "price": eq["price"], "type": "EQUAL_LEVEL"})
-        opp_dir = "BEARISH" if is_bull else "BULLISH"
+            if eq["timeframe"] in ("1d", "4h") and eq["type"] == eq_kind and _is_valid_side(eq.get("price")):
+                targets.append({"source": f"{eq['timeframe']}_{eq_kind}", "price": eq["price"], "type": "EQUAL_LEVEL"})
         for ob in tf_obs.get("1d", []):
             if ob["status"] == "ACTIVE" and ob["direction"] == opp_dir:
                 ref = ob["bottom"] if is_bull else ob["top"]
-                if (is_bull and ref > current_price) or (not is_bull and ref < current_price):
+                if _is_valid_side(ref):
                     targets.append({"source": f"1d_{opp_dir}_OB", "price": ref, "type": "OPPOSING_POI"})
     else:  # SWING
         pool_key = "bsl_highs" if is_bull else "ssl_lows"
         for p in liquidity.get("pools", {}).get("4h", {}).get(pool_key, [])[:3]:
-            if (is_bull and p["price"] > current_price) or (not is_bull and p["price"] < current_price):
+            if _is_valid_side(p.get("price")):
                 targets.append({"source": f"4h_{p['type']}", "price": p["price"], "type": "4H_POOL"})
-        key_level = liquidity.get("pwh") if is_bull else liquidity.get("pwl")
-        if key_level and key_level["price"] is not None:
-            if (is_bull and key_level["price"] > current_price) or (
-                not is_bull and key_level["price"] < current_price
-            ):
-                targets.append({
-                    "source": key_level["label"],
-                    "price": key_level["price"],
-                    "type": "WEEKLY_LIQUIDITY",
-                })
-        opp_dir = "BEARISH" if is_bull else "BULLISH"
+        weekly_key = liquidity.get("pwh") if is_bull else liquidity.get("pwl")
+        if weekly_key and _is_valid_side(weekly_key.get("price")):
+            targets.append({
+                "source": weekly_key["label"],
+                "price": weekly_key["price"],
+                "type": "WEEKLY_LIQUIDITY",
+            })
+        for eq in liquidity.get("equal_levels", []):
+            if eq["timeframe"] in ("4h", "1w") and eq["type"] == eq_kind and _is_valid_side(eq.get("price")):
+                targets.append({"source": f"{eq['timeframe']}_{eq_kind}", "price": eq["price"], "type": "EQUAL_LEVEL"})
         for tf_poi in ("4h", "1w"):
             for ob in tf_obs.get(tf_poi, []):
                 if ob["status"] == "ACTIVE" and ob["direction"] == opp_dir:
                     ref = ob["bottom"] if is_bull else ob["top"]
-                    if (is_bull and ref > current_price) or (not is_bull and ref < current_price):
+                    if _is_valid_side(ref):
                         targets.append({"source": f"{tf_poi}_{opp_dir}_OB", "price": ref, "type": "OPPOSING_POI"})
 
     targets.sort(key=lambda x: abs(x["price"] - current_price))
@@ -991,10 +1077,20 @@ def analyze_all_timeframes(
     tf_summaries: Dict[str, Any] = {}
     tf_obs_all: Dict[str, List[Dict[str, Any]]] = {}
 
+    resolved_symbol = market_data.get("symbol", symbol.upper().strip())
     for tf in ("1w", "1d", "4h", "1h", "15m", "10m"):
         df = timeframes.get(tf, pd.DataFrame())
         disp_fvg = detect_displacement_and_fvg(df, timeframe=tf)
-        obs = detect_order_blocks(df, timeframe=tf, disp_fvg_result=disp_fvg) if tf in HTF_OB_TIMEFRAMES else []
+        obs = (
+            detect_order_blocks(
+                df,
+                timeframe=tf,
+                disp_fvg_result=disp_fvg,
+                symbol=resolved_symbol if tf == "1h" else None,
+            )
+            if tf in HTF_OB_TIMEFRAMES
+            else []
+        )
         tf_obs_all[tf] = obs
         active_obs = [ob for ob in obs if ob["status"] == "ACTIVE"]
 
@@ -1032,15 +1128,19 @@ def analyze_all_timeframes(
     intraday_ob = _select_intermediate_ob(tf_obs_all.get("1h", []), intraday_bias)
     intraday_ltf_10m = detect_ltf_trigger(timeframes.get("10m", pd.DataFrame()), "10m", intraday_ob)
     intraday_ltf_15m = detect_ltf_trigger(timeframes.get("15m", pd.DataFrame()), "15m", intraday_ob)
-    intraday_dir = intraday_ob["direction"] if intraday_ob else (
-        intraday_bias if intraday_bias in ("BULLISH", "BEARISH") else None
+    # Lock target direction strictly to HTF bias when directional (Step 1 -> Step 4)
+    intraday_dir = intraday_bias if intraday_bias in ("BULLISH", "BEARISH") else (
+        intraday_ob["direction"] if intraday_ob else None
     )
     intraday_targets = _pick_target_liquidity(intraday_dir, current_price, "INTRADAY", liquidity, tf_obs_all)
     intraday_prefilter = bool(
-        intraday_ob is not None
+        intraday_bias in ("BULLISH", "BEARISH")
+        and intraday_ob is not None
         and intraday_ob["status"] == "ACTIVE"
+        and intraday_ob["direction"] == intraday_bias
         and (intraday_ob["is_price_inside_ob"] or intraday_ob["recently_tapped"])
         and (intraday_ltf_10m["prefilter_ready"] or intraday_ltf_15m["prefilter_ready"])
+        and bool(intraday_targets)
     )
 
     # --- Model B: SWING (1W -> 4H OB -> 1H Displacement) ---
@@ -1049,15 +1149,19 @@ def analyze_all_timeframes(
     )
     swing_ob = _select_intermediate_ob(tf_obs_all.get("4h", []), swing_bias)
     swing_ltf_1h = detect_ltf_trigger(timeframes.get("1h", pd.DataFrame()), "1h", swing_ob)
-    swing_dir = swing_ob["direction"] if swing_ob else (
-        swing_bias if swing_bias in ("BULLISH", "BEARISH") else None
+    # Lock target direction strictly to HTF bias when directional (Step 1 -> Step 4)
+    swing_dir = swing_bias if swing_bias in ("BULLISH", "BEARISH") else (
+        swing_ob["direction"] if swing_ob else None
     )
     swing_targets = _pick_target_liquidity(swing_dir, current_price, "SWING", liquidity, tf_obs_all)
     swing_prefilter = bool(
-        swing_ob is not None
+        swing_bias in ("BULLISH", "BEARISH")
+        and swing_ob is not None
         and swing_ob["status"] == "ACTIVE"
+        and swing_ob["direction"] == swing_bias
         and (swing_ob["is_price_inside_ob"] or swing_ob["recently_tapped"])
         and swing_ltf_1h["prefilter_ready"]
+        and bool(swing_targets)
     )
 
     return {

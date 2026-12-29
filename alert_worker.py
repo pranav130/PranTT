@@ -37,6 +37,7 @@ from dotenv import load_dotenv
 
 import ai_engine
 import data_fetcher
+import shadow_logger
 import smc_detector
 from strategy_backtester import load_watchlist
 
@@ -1054,6 +1055,20 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
     for symbol in watchlist:
         try:
             market_data = data_fetcher.fetch_multi_timeframe(symbol)
+            # Silent background evaluation of shadow 1H continuation OBs on latest candle
+            try:
+                tfs = market_data.get("timeframes", {})
+                ref_df = tfs.get("1h")
+                if ref_df is not None and not ref_df.empty:
+                    latest_bar = ref_df.iloc[-1]
+                    shadow_logger.evaluate_shadow_obs(
+                        symbol,
+                        float(latest_bar["high"]),
+                        float(latest_bar["low"]),
+                        candle_time=ref_df.index[-1],
+                    )
+            except Exception as shadow_exc:
+                logger.debug("Shadow OB eval skipped for %s: %s", symbol, shadow_exc)
             smc_json = smc_detector.analyze_all_timeframes(symbol, market_data=market_data)
             stats["symbols_scanned"] += 1
         except Exception as exc:
@@ -1065,7 +1080,17 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
         for mode in ("INTRADAY", "SWING"):
             model_state = smc_json.get("models", {}).get(mode, {})
             if not model_state.get("prefilter_pass"):
-                logger.info("[%s] %s: Pre-filter WAIT (0 Gemini tokens used).", mode, symbol)
+                bias = model_state.get("htf_bias", "NEUTRAL")
+                ob = model_state.get("active_intermediate_ob")
+                ob_desc = f"{ob['direction']}[{ob['bottom']}-{ob['top']}]" if ob else "None"
+                targets = model_state.get("target_liquidity", [])
+                tgt_desc = f"{targets[0]['source']}@{targets[0]['price']}" if targets else "None"
+                ltf_trigs = model_state.get("ltf_triggers", {})
+                ltf_ready = [k for k, t in ltf_trigs.items() if isinstance(t, dict) and t.get("prefilter_ready")]
+                logger.info(
+                    "[%s] %s: Pre-filter WAIT (bias=%s, ob=%s, ltf_ready=%s, target=%s; 0 Gemini tokens used).",
+                    mode, symbol, bias, ob_desc, ltf_ready or "none", tgt_desc,
+                )
                 continue
 
             candle_ts = _latest_ltf_timestamp(smc_json, mode)

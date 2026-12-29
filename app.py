@@ -495,27 +495,42 @@ with tab_live:
             s1_state = "PASS" if htf_bias in ("BULLISH", "BEARISH") else ("CONFLICT" if htf_bias == "CONFLICTING" else "PENDING")
             s1 = f"{s1_state}: {htf_bias} — {model_state.get('htf_bias_reason', '')}"
 
+            tf_label = "1h" if mode == "INTRADAY" else "4h"
             ob = model_state.get("active_intermediate_ob")
+            if htf_bias in ("BULLISH", "BEARISH") and ob and ob.get("direction") != htf_bias:
+                ob = None
             if ob and (ob.get("is_price_inside_ob") or ob.get("recently_tapped")):
                 s2 = f"PASS: Tapping {ob['timeframe']} {ob['direction']} OB [{ob['bottom']}–{ob['top']}]"
             elif ob:
                 s2 = f"PENDING: Active {ob['timeframe']} {ob['direction']} OB [{ob['bottom']}–{ob['top']}] ({ob['distance_pct']}% away)"
+            elif htf_bias in ("BULLISH", "BEARISH"):
+                s2 = f"PENDING: No active {tf_label} {htf_bias} OB aligned."
             else:
-                s2 = f"PENDING: No active {'1h' if mode == 'INTRADAY' else '4h'} OB aligned."
+                s2 = f"PENDING: No active {tf_label} OB aligned."
 
             ltf_trigs = model_state.get("ltf_triggers", {})
-            confirmed_tfs = [k for k, t in ltf_trigs.items() if t.get("prefilter_ready")]
+            confirmed_tfs = [
+                k for k, t in ltf_trigs.items()
+                if t.get("prefilter_ready")
+                and (htf_bias not in ("BULLISH", "BEARISH") or t.get("direction") == htf_bias)
+            ]
             if confirmed_tfs:
                 s3 = f"PASS: Confirmation displacement detected on {', '.join(confirmed_tfs)}."
             else:
                 s3 = f"PENDING: Waiting for {'10m/15m' if mode == 'INTRADAY' else '1H'} displacement or MSS out of OB."
 
+            curr_price = float(smc.get("current_price") or 0.0)
             targets = model_state.get("target_liquidity", [])
+            if htf_bias == "BULLISH" and curr_price > 0:
+                targets = [t for t in targets if float(t.get("price") or 0.0) > curr_price]
+            elif htf_bias == "BEARISH" and curr_price > 0:
+                targets = [t for t in targets if float(t.get("price") or 0.0) < curr_price]
             if targets:
                 t0 = targets[0]
                 s4 = f"PASS: Nearest target {t0['source']} @ {t0['price']}"
             else:
-                s4 = "PENDING: No opposing unmitigated liquidity target identified."
+                side_lbl = "upside " if htf_bias == "BULLISH" else ("downside " if htf_bias == "BEARISH" else "")
+                s4 = f"PENDING: No {side_lbl}unmitigated liquidity target identified."
 
         for idx_step, (title, raw) in enumerate([
             ("Step 1 — HTF Bias", s1),
