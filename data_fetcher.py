@@ -17,6 +17,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -26,7 +27,7 @@ import requests
 import yfinance as yf
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,23 @@ logger = logging.getLogger(__name__)
 BINANCE_FAPI_BASE = "https://fapi.binance.com"
 OANDA_PRACTICE_BASE = "https://api-fxpractice.oanda.com"
 OANDA_LIVE_BASE = "https://api-fxtrade.oanda.com"
+TWELVEDATA_BASE = "https://api.twelvedata.com"
+
+TWELVEDATA_INTERVAL_MAP: Dict[str, str] = {
+    "1w": "1week",
+    "1d": "1day",
+    "4h": "4h",
+    "1h": "1h",
+    "15m": "15min",
+    "5m": "5min",
+}
+
+TWELVEDATA_SYMBOL_MAP: Dict[str, str] = {
+    "XAU_USD": "XAU/USD",
+    "XAUUSD": "XAU/USD",
+    "GC=F": "XAU/USD",
+    "GOLD": "XAU/USD",
+}
 
 CRYPTO_SYMBOLS: List[str] = ["BTCUSDT", "ETHUSDT"]
 
@@ -52,6 +70,8 @@ CRYPTO_YFINANCE_MAP: Dict[str, str] = {
 TRADFI_SYMBOL_MAP: Dict[str, Dict[str, str]] = {
     "GC=F": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold Futures (GC=F / XAU_USD)"},
     "XAU_USD": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold (XAU_USD / GC=F)"},
+    "XAUUSD": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold (XAUUSD / XAU/USD)"},
+    "GOLD": {"oanda": "XAU_USD", "yfinance": "GC=F", "label": "Gold (GOLD / XAU/USD)"},
     "NQ=F": {"oanda": "NAS100_USD", "yfinance": "NQ=F", "label": "Nasdaq 100 Futures (NQ=F / NAS100_USD)"},
     "NAS100_USD": {"oanda": "NAS100_USD", "yfinance": "NQ=F", "label": "Nasdaq 100 (NAS100_USD / NQ=F)"},
     "YM=F": {"oanda": "US30_USD", "yfinance": "YM=F", "label": "Dow Jones Futures (YM=F / US30_USD)"},
@@ -308,6 +328,83 @@ def fetch_binance_flow(symbol: str, timeout: int = 10) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------
+# Twelve Data Spot Gold (XAU/USD) Primary Feed
+# ------------------------------------------------------------------------------
+
+def _get_twelvedata_api_key() -> str:
+    """Read TWELVEDATA_API_KEY from environment, falling back to Streamlit st.secrets."""
+    val = os.getenv("TWELVEDATA_API_KEY", "").strip()
+    if val:
+        return val
+    try:
+        import streamlit as st
+        if "TWELVEDATA_API_KEY" in st.secrets:
+            return str(st.secrets["TWELVEDATA_API_KEY"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def fetch_twelvedata_candles(
+    symbol: str,
+    timeframe: str,
+    count: int = 300,
+    timeout: int = 12,
+) -> pd.DataFrame:
+    """
+    Fetch OHLCV candles from Twelve Data REST API (e.g. spot XAU/USD).
+    Uses lightweight outputsize (120 for 1d/1w, 300 for intraday) and enforces
+    UTC timestamps sorted ascending (oldest -> newest).
+    """
+    api_key = _get_twelvedata_api_key()
+    if not api_key:
+        raise RuntimeError("TWELVEDATA_API_KEY is not configured in environment.")
+
+    interval = TWELVEDATA_INTERVAL_MAP.get(timeframe)
+    if not interval:
+        raise ValueError(f"Unsupported Twelve Data timeframe: {timeframe}")
+
+    max_size = 120 if timeframe in ("1d", "1w") else 300
+    outputsize = min(int(count), max_size)
+    url = f"{TWELVEDATA_BASE}/time_series"
+    params = {
+        "symbol": symbol,
+        "interval": interval,
+        "outputsize": outputsize,
+        "timezone": "UTC",
+        "order": "ASC",
+        "apikey": api_key,
+    }
+    resp = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, dict) or payload.get("status") == "error":
+        code = payload.get("code", "?") if isinstance(payload, dict) else "?"
+        msg = payload.get("message", "Unknown Twelve Data error") if isinstance(payload, dict) else str(payload)[:200]
+        raise RuntimeError(f"Twelve Data error ({code}): {msg}")
+
+    values = payload.get("values") or []
+    if not values:
+        raise RuntimeError(f"Twelve Data returned empty values for {symbol} {interval}.")
+
+    records = []
+    for row in values:
+        records.append({
+            "timestamp": row["datetime"],
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+            "volume": float(row.get("volume", 0.0) or 0.0),
+        })
+
+    df = pd.DataFrame(records)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df.set_index("timestamp", inplace=True)
+    return _standardize_ohlcv(df)
+
+
+# ------------------------------------------------------------------------------
 # OANDA v20 Practice API & yfinance Fallback (Gold & US Indices)
 # ------------------------------------------------------------------------------
 
@@ -455,10 +552,43 @@ def fetch_multi_timeframe(
         }
     else:
         resolved = resolve_tradfi_symbol(sym)
+        td_symbol = TWELVEDATA_SYMBOL_MAP.get(sym)
+        td_key = _get_twelvedata_api_key()
+        use_twelvedata = bool(td_symbol and td_key)
         oanda_key = os.getenv("OANDA_API_KEY", "").strip()
-        use_oanda = bool(oanda_key)
+        use_oanda = bool(oanda_key) and not use_twelvedata
+        used_unified = False
 
-        if use_oanda:
+        if use_twelvedata:
+            data_source = "twelvedata"
+            td_failures = 0
+            for tf in BASE_TIMEFRAMES:
+                try:
+                    tf_count = 120 if tf in ("1d", "1w") else min(int(tf_limits[tf]), 300)
+                    timeframes[tf] = fetch_twelvedata_candles(
+                        td_symbol, tf, count=tf_count
+                    )
+                except Exception as exc:
+                    td_failures += 1
+                    logger.warning(
+                        "Twelve Data fetch failed for %s %s (%s); keeping unified source check.",
+                        td_symbol, tf, exc,
+                    )
+                    errors[tf] = f"twelvedata: {exc}"
+                    timeframes[tf] = _empty_ohlcv_df()
+                    break
+            if td_failures > 0:
+                logger.warning(
+                    "Falling back ALL timeframes of %s to unified yfinance ticker %s to prevent spot/futures basis mismatch.",
+                    sym, resolved["yfinance"],
+                )
+                timeframes = {}
+                use_twelvedata = False
+                use_oanda = bool(oanda_key)
+            else:
+                used_unified = True
+
+        if not used_unified and use_oanda:
             data_source = "oanda"
             oanda_failures = 0
             for tf in BASE_TIMEFRAMES:
@@ -485,8 +615,10 @@ def fetch_multi_timeframe(
                 data_source = "yfinance"
                 use_oanda = False
                 timeframes = {}
+            else:
+                used_unified = True
 
-        if not use_oanda:
+        if not used_unified:
             data_source = "yfinance"
             # Optimization: fetch 1h once and derive 4h cleanly via resampling
             yf_1h_cache: Optional[pd.DataFrame] = None
