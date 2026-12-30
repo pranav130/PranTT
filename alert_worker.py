@@ -69,6 +69,22 @@ def format_ist(value: Any = None) -> str:
         return str(value)
 
 
+def format_ist_hhmm(value: Any = None) -> str:
+    """Format a datetime/ISO timestamp string as HH:MM in Indian Standard Time."""
+    if value is None:
+        return datetime.now(IST).strftime("%H:%M")
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime("%H:%M")
+    try:
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(IST).strftime("%H:%M")
+    except Exception:
+        return str(value)
+
+
 JOURNAL_COLUMNS = [
     "Date",
     "Model",
@@ -471,6 +487,14 @@ def test_telegram_connection() -> Tuple[bool, str]:
     return send_telegram_message(msg, parse_mode="HTML")
 
 
+def _shorten_one_line(text: Any, max_len: int = 80) -> str:
+    """Collapse whitespace to a single line and truncate cleanly."""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
 def format_alert_message(
     model: str,
     symbol: str,
@@ -479,36 +503,123 @@ def format_alert_message(
     candle_ts: Optional[str] = None,
     news_warning: Optional[Dict[str, Any]] = None,
 ) -> str:
-    direction = verdict.get("verdict", "WAIT")
+    direction = str(verdict.get("verdict", "WAIT")).upper()
     icon = "🟢" if direction == "LONG" else "🔴"
-    model_info = smc_json.get("models", {}).get(model, {})
+    model_info = smc_json.get("models", {}).get(model, {}) or {}
     ob = model_info.get("active_intermediate_ob") or {}
-    ob_str = f"{ob.get('timeframe', '')} {ob.get('direction', '')} [{ob.get('bottom')} – {ob.get('top')}]" if ob else "N/A"
-    target_label = "PDH/PDL" if model == "INTRADAY" else "PWH/PWL"
-    alert_time = format_ist()
-    candle_line = f"Candle: <code>{html.escape(format_ist(candle_ts))}</code>\n" if candle_ts else ""
-    active_warn = news_warning or verdict.get("news_warning") or {}
-    news_line = (
-        f"⚠️ <b>NEWS WARNING (±{active_warn.get('window_minutes', 30)}m):</b> "
-        f"{html.escape(str(active_warn.get('summary', 'High-impact event nearby.')))}\n"
-        if active_warn.get("active")
+
+    # Confidence & R:R
+    conf = verdict.get("confidence", 0)
+    rr_raw = verdict.get("risk_reward", "N/A")
+    rr_str = f"{rr_raw:.2f}" if isinstance(rr_raw, (int, float)) else str(rr_raw)
+
+    # Invalidation (concise, inside Stop-Loss parentheses)
+    raw_inval = str(verdict.get("invalidation_rule") or "").strip()
+    inval_short = _shorten_one_line(raw_inval, max_len=45) if raw_inval else ""
+    sl_suffix = f" ({html.escape(inval_short)})" if inval_short else ""
+
+    # Target liquidity label
+    targets = model_info.get("target_liquidity") or []
+    target_label = (
+        str(targets[0].get("source") or targets[0].get("label") or "").strip()
+        if targets and isinstance(targets[0], dict)
         else ""
+    )
+    if not target_label:
+        target_label = "PDH/PDL" if model == "INTRADAY" else "PWH/PWL"
+
+    # Setup Context — Bullet 1: Bias & POI (strictly concise single line)
+    htf_tf = "1D" if model == "INTRADAY" else "1W"
+    htf_bias = str(model_info.get("htf_bias") or ("BULLISH" if direction == "LONG" else "BEARISH")).upper()
+    sweep_note = ""
+    recent_sweeps = (smc_json.get("liquidity") or {}).get("recent_sweeps") or []
+    for sw in reversed(recent_sweeps):
+        if (
+            isinstance(sw, dict)
+            and str(sw.get("timeframe", "")).lower() == htf_tf.lower()
+            and str(sw.get("bias_implication", "")).upper() == htf_bias
+        ):
+            lvl = str(sw.get("level_name") or sw.get("type") or "").replace("_", " ").strip()
+            if lvl:
+                sweep_note = f" {lvl} sweep"
+            break
+    ob_range = (
+        f"{str(ob.get('timeframe', '')).upper()} OB {ob.get('bottom')}–{ob.get('top')}"
+        if ob and ob.get("bottom") is not None and ob.get("top") is not None
+        else "No active OB"
+    )
+    bias_poi = f"{htf_tf} {htf_bias.title()}{sweep_note} | {ob_range}"
+
+    # Setup Context — Bullet 2: LTF Trigger (10m/15m MSS or displacement level)
+    ltf_triggers = model_info.get("ltf_triggers") or {}
+    trigger_parts: List[str] = []
+    chosen_tf = ""
+    chosen_trig: Dict[str, Any] = {}
+    for tf_key, trig in ltf_triggers.items():
+        if not isinstance(trig, dict):
+            continue
+        if trig.get("ltf_mss"):
+            chosen_tf, chosen_trig = tf_key, trig
+            break
+        if trig.get("ltf_displacement") and not chosen_trig:
+            chosen_tf, chosen_trig = tf_key, trig
+    if not chosen_trig and ltf_triggers:
+        for tf_key, trig in ltf_triggers.items():
+            if isinstance(trig, dict):
+                chosen_tf, chosen_trig = tf_key, trig
+                break
+    if chosen_trig:
+        if chosen_trig.get("ltf_mss") and chosen_trig.get("mss_level") is not None:
+            trigger_parts.append(f"{chosen_tf} MSS @ {chosen_trig['mss_level']}")
+        elif chosen_trig.get("ltf_displacement"):
+            disp = chosen_trig.get("ltf_displacement_detail") or {}
+            if disp.get("close") is not None:
+                trigger_parts.append(f"{chosen_tf} Disp @ {disp['close']}")
+            elif disp.get("atr_multiple") is not None:
+                trigger_parts.append(f"{chosen_tf} Disp ({disp['atr_multiple']}x ATR)")
+            else:
+                trigger_parts.append(f"{chosen_tf} Disp")
+        elif chosen_trig.get("mss_level") is not None:
+            trigger_parts.append(f"{chosen_tf} MSS lvl {chosen_trig['mss_level']}")
+        else:
+            trigger_parts.append(f"{chosen_tf} pending")
+    ltf_trigger_str = trigger_parts[0] if trigger_parts else "N/A"
+
+    # Conditional News Warning (only if high-impact event active within ±30m)
+    active_warn = news_warning or verdict.get("news_warning") or {}
+    news_block = ""
+    if active_warn.get("active"):
+        events = [
+            ev for ev in (active_warn.get("events") or [])
+            if isinstance(ev, dict) and abs(float(ev.get("minutes_delta", 0) or 0)) <= 30
+        ]
+        if events:
+            closest = min(events, key=lambda e: abs(float(e.get("minutes_delta", 0) or 0)))
+            headline = _shorten_one_line(closest.get("title") or active_warn.get("summary") or "High-impact event", 70)
+        else:
+            headline = _shorten_one_line(active_warn.get("summary") or "High-impact event nearby", 70)
+        news_block = f"⚠️ <b>NEWS WARNING:</b> {html.escape(headline)}\n\n"
+
+    # Footer: single-line IST HH:MM timestamp
+    alert_hhmm = format_ist_hhmm()
+    footer = (
+        f"🕒 {alert_hhmm} IST (Candle: {format_ist_hhmm(candle_ts)})"
+        if candle_ts
+        else f"🕒 {alert_hhmm} IST"
     )
 
     return (
-        f"{icon} <b>ICT/SMC SIGNAL — {html.escape(direction)}</b>\n"
-        f"{news_line}"
-        f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
-        f"{candle_line}"
-        f"Model: <code>{html.escape(model)}</code> | Symbol: <code>{html.escape(symbol)}</code>\n"
-        f"Confidence: <code>{verdict.get('confidence', 0)}%</code>\n"
-        f"Active OB Zone: <code>{html.escape(ob_str)}</code>\n"
-        f"Entry: <code>{verdict.get('entry_price')}</code>\n"
-        f"Stop-Loss: <code>{verdict.get('stop_loss')}</code>\n"
-        f"Target ({target_label}): <code>{verdict.get('target_price')}</code>\n"
-        f"R:R: <code>{verdict.get('risk_reward')}</code>\n"
-        f"Invalidation: {html.escape(str(verdict.get('invalidation_rule', 'N/A')))}\n\n"
-        f"<i>{html.escape(str(verdict.get('reasoning', ''))[:400])}</i>"
+        f"{icon} <b>{html.escape(direction)} | {html.escape(symbol)} ({html.escape(model)})</b>\n"
+        f"<b>Confidence:</b> {html.escape(str(conf))}% | <b>R:R:</b> {html.escape(rr_str)}\n\n"
+        f"<b>Execution Levels</b>\n"
+        f"• <b>Entry:</b> <code>{verdict.get('entry_price')}</code>\n"
+        f"• <b>Stop-Loss:</b> <code>{verdict.get('stop_loss')}</code>{sl_suffix}\n"
+        f"• <b>Target:</b> <code>{verdict.get('target_price')}</code> ({html.escape(target_label)})\n\n"
+        f"<b>Setup Context</b>\n"
+        f"• <b>Bias &amp; POI:</b> {html.escape(bias_poi)}\n"
+        f"• <b>LTF Trigger:</b> {html.escape(ltf_trigger_str)}\n\n"
+        f"{news_block}"
+        f"{footer}"
     )
 
 
@@ -805,6 +916,95 @@ def generate_setup_chart(
         return None
 
 
+SETUP_STATE_LABELS = {
+    "STATE_A_HTF_ACH": "State A: Direct",
+    "STATE_B_NO_ACH_MSS": "State B: 1H MSS Confirmed",
+    "STATE_C_PYRAMID": "State C: Pyramid Add-on",
+}
+
+SL_ANCHOR_LABELS = {
+    "15M_OB": "15m OB",
+    "1H_OB": "1H OB",
+}
+
+
+def format_webhook_alert_message(
+    symbol: str,
+    setup: str,
+    tier: str,
+    side: str,
+    entry: float,
+    sl: float,
+    tp: float,
+    rr: float,
+    win_rate_summary: str,
+    ai_note: str = "",
+    session: str = "",
+    news_warning: Optional[Dict[str, Any]] = None,
+    signal_id: Optional[int] = None,
+    setup_state: Optional[str] = None,
+    setup_type: Optional[str] = None,
+    htf_achievement: Optional[bool] = None,
+    ltf_achievement: Optional[bool] = None,
+    cycle_type: Optional[str] = None,
+    sl_anchor: Optional[str] = None,
+) -> str:
+    """Build the HTML Telegram alert message & chart caption with 3-state execution details."""
+    direction = side.upper().strip()
+    state_key = (setup_state or "").strip().upper()
+    is_pyramid = state_key == "STATE_C_PYRAMID" or (setup_type or "").strip().upper() == "CONTINUATION_PYRAMID"
+    icon = "➕" if is_pyramid else ("🟢" if direction == "LONG" else "🔴")
+    header_tag = (
+        f"CONTINUATION / LOT-ADD — {html.escape(direction)}"
+        if is_pyramid
+        else f"TRADINGVIEW WEBHOOK — {html.escape(direction)}"
+    )
+    alert_time = format_ist()
+    session_line = f"Session: <code>{html.escape(session)}</code>\n" if session else ""
+    news_line = (
+        f"⚠️ <b>NEWS WARNING (±{news_warning.get('window_minutes', 30)}m):</b> "
+        f"{html.escape(str(news_warning.get('summary', 'High-impact event nearby.')))}\n"
+        if news_warning and news_warning.get("active")
+        else ""
+    )
+
+    state_label = SETUP_STATE_LABELS.get(state_key, state_key or "State A: Direct")
+    htf_ach_txt = "YES" if htf_achievement is True else ("NO" if htf_achievement is False else "N/A")
+    ltf_ach_txt = "YES" if ltf_achievement is True else ("NO" if ltf_achievement is False else "N/A")
+    anchor_key = (sl_anchor or "15M_OB").strip().upper()
+    anchor_label = SL_ANCHOR_LABELS.get(anchor_key, anchor_key)
+    cycle_label = (cycle_type or "NONE").strip() or "NONE"
+
+    state_block = (
+        f"State: <code>{html.escape(state_label)}</code>\n"
+        f"HTF Achievement: <code>{htf_ach_txt}</code> | LTF Achievement: <code>{ltf_ach_txt}</code>\n"
+        f"Cycle Context: <code>{html.escape(cycle_label)}</code> | SL Anchor: <code>{html.escape(anchor_label)}</code>\n"
+    )
+    entry_kind = "Entry (Lot-Add / Scale-In)" if is_pyramid else "Entry"
+    note_block = f"\n\n<i>{html.escape(ai_note[:380])}</i>" if ai_note else ""
+    tap_prompt = (
+        f"\n\n<b>Tap 1 — Log Your Outcome for Signal #{signal_id}:</b>"
+        if signal_id is not None
+        else ""
+    )
+    return (
+        f"{icon} <b>{header_tag}</b>\n"
+        f"{news_line}"
+        f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
+        f"{session_line}"
+        f"{state_block}"
+        f"Symbol: <code>{html.escape(symbol)}</code> | Tier: <code>{html.escape(tier)}</code>\n"
+        f"Setup: <code>{html.escape(setup)}</code>\n"
+        f"{entry_kind}: <code>{entry}</code>\n"
+        f"Stop-Loss ({html.escape(anchor_label)}): <code>{sl}</code>\n"
+        f"Take-Profit: <code>{tp}</code>\n"
+        f"R:R: <code>{rr:.2f}:1</code>\n"
+        f"Win Rate: <code>{html.escape(win_rate_summary)}</code>"
+        f"{note_block}"
+        f"{tap_prompt}"
+    )
+
+
 def send_webhook_alert(
     symbol: str,
     setup: str,
@@ -823,6 +1023,12 @@ def send_webhook_alert(
     news_warning: Optional[Dict[str, Any]] = None,
     signal_id: Optional[int] = None,
     target_chat_ids: Optional[List[str]] = None,
+    setup_state: Optional[str] = None,
+    setup_type: Optional[str] = None,
+    htf_achievement: Optional[bool] = None,
+    ltf_achievement: Optional[bool] = None,
+    cycle_type: Optional[str] = None,
+    sl_anchor: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Send a formatted Telegram alert for a TradingView webhook trade setup.
@@ -831,36 +1037,35 @@ def send_webhook_alert(
     (tier == "A+" and max(all_time_wr, last_90d_wr) >= 80.0).
     Falls back cleanly to `sendMessage` if chart generation fails.
     """
-    direction = side.upper().strip()
-    icon = "🟢" if direction == "LONG" else "🔴"
-    alert_time = format_ist()
-    session_line = f"Session: <code>{html.escape(session)}</code>\n" if session else ""
-    news_line = (
-        f"⚠️ <b>NEWS WARNING (±{news_warning.get('window_minutes', 30)}m):</b> "
-        f"{html.escape(str(news_warning.get('summary', 'High-impact event nearby.')))}\n"
-        if news_warning and news_warning.get("active")
-        else ""
+    msg = format_webhook_alert_message(
+        symbol=symbol,
+        setup=setup,
+        tier=tier,
+        side=side,
+        entry=entry,
+        sl=sl,
+        tp=tp,
+        rr=rr,
+        win_rate_summary=win_rate_summary,
+        ai_note=ai_note,
+        session=session,
+        news_warning=news_warning,
+        signal_id=signal_id,
+        setup_state=setup_state,
+        setup_type=setup_type,
+        htf_achievement=htf_achievement,
+        ltf_achievement=ltf_achievement,
+        cycle_type=cycle_type,
+        sl_anchor=sl_anchor,
     )
-    note_block = f"\n\n<i>{html.escape(ai_note[:380])}</i>" if ai_note else ""
-    tap_prompt = (
-        f"\n\n<b>Tap 1 — Log Your Outcome for Signal #{signal_id}:</b>"
-        if signal_id is not None
-        else ""
-    )
-    msg = (
-        f"{icon} <b>TRADINGVIEW WEBHOOK — {html.escape(direction)}</b>\n"
-        f"{news_line}"
-        f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
-        f"{session_line}"
-        f"Symbol: <code>{html.escape(symbol)}</code> | Tier: <code>{html.escape(tier)}</code>\n"
-        f"Setup: <code>{html.escape(setup)}</code>\n"
-        f"Entry: <code>{entry}</code>\n"
-        f"Stop-Loss: <code>{sl}</code>\n"
-        f"Take-Profit: <code>{tp}</code>\n"
-        f"R:R: <code>{rr:.2f}:1</code>\n"
-        f"Win Rate: <code>{html.escape(win_rate_summary)}</code>"
-        f"{note_block}"
-        f"{tap_prompt}"
+
+    state_key = (setup_state or "").strip().upper()
+    state_label = SETUP_STATE_LABELS.get(state_key, state_key or "State A: Direct")
+    anchor_key = (sl_anchor or "15M_OB").strip().upper()
+    anchor_label = SL_ANCHOR_LABELS.get(anchor_key, anchor_key)
+    chart_title = (
+        f"{symbol} | {state_label} | SL: {anchor_label} | "
+        f"All-Time WR: {all_time_wr:.1f}% | 90d WR: {last_90d_wr:.1f}%"
     )
 
     markup = build_outcome_keyboard(int(signal_id)) if signal_id is not None else None
@@ -880,6 +1085,7 @@ def send_webhook_alert(
             all_time_wr=all_time_wr,
             last_90d_wr=last_90d_wr,
             output_path=PROJECT_DIR / "temp_setup.png",
+            title_override=chart_title,
         )
         if chart_path is not None:
             try:

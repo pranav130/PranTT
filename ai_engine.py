@@ -419,11 +419,17 @@ def review_webhook_setup(
     rr: float,
     win_rate_summary: str,
     news_warning: Optional[Dict[str, Any]] = None,
+    setup_state: Optional[str] = None,
+    setup_type: Optional[str] = None,
+    htf_achievement: Optional[bool] = None,
+    ltf_achievement: Optional[bool] = None,
+    cycle_type: Optional[str] = None,
+    sl_anchor: Optional[str] = None,
 ) -> str:
     """
     Generate a concise Gemini note for an incoming TradingView ICT/SMC webhook alert,
-    incorporating historical All-Time and Last 90-Day win rates and optional ±30m
-    high-impact USD/BTC news warnings.
+    incorporating historical All-Time and Last 90-Day win rates, 3-state Achievement
+    & Cycle Continuation context, and optional ±30m high-impact USD/BTC news warnings.
     """
     warn_line = ""
     if news_warning and news_warning.get("active"):
@@ -431,12 +437,22 @@ def review_webhook_setup(
             f"- NEWS WARNING (±{news_warning.get('window_minutes', 30)}m): "
             f"{news_warning.get('summary', 'High-impact USD/BTC event nearby.')}\n"
         )
+    state_lines = ""
+    if setup_state:
+        htf_lbl = "YES" if htf_achievement else ("NO" if htf_achievement is False else "N/A")
+        ltf_lbl = "YES" if ltf_achievement else ("NO" if ltf_achievement is False else "N/A")
+        state_lines = (
+            f"- Execution State: {setup_state} (Type: {setup_type or 'INITIAL_REVERSAL'})\n"
+            f"- Achievement: HTF={htf_lbl}, LTF={ltf_lbl}\n"
+            f"- Cycle Context: {cycle_type or 'NONE'} | SL Anchor: {sl_anchor or '15M_OB'}\n"
+        )
     prompt = (
         f"A TradingView ICT/SMC webhook alert just fired at { _to_ist_str(datetime.now(timezone.utc)) }.\n"
         f"- Symbol: {symbol}\n"
         f"- Setup: {setup}\n"
         f"- Tier: {tier}\n"
         f"- Side: {side}\n"
+        f"{state_lines}"
         f"- Entry: {entry}\n"
         f"- Stop-Loss: {sl}\n"
         f"- Take-Profit: {tp}\n"

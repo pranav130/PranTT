@@ -342,9 +342,16 @@ current_user_name: str = str(current_user["user_name"])
 webhook_tracker.init_db()
 with webhook_tracker.get_db() as _conn:
     personal_stats = webhook_tracker.get_user_stats(_conn, current_user_id)
+    personal_state_stats_live = webhook_tracker.get_user_setup_state_win_rates(
+        _conn, current_user_id, source="LIVE"
+    )
+    personal_state_stats_all = webhook_tracker.get_user_setup_state_win_rates(
+        _conn, current_user_id, source=None
+    )
     personal_trade_rows = _conn.execute(
         """
-        SELECT signal_id, timestamp, symbol, setup, tier, side, entry, sl, tp, rr,
+        SELECT signal_id, timestamp, symbol, setup, setup_state, htf_achievement,
+               ltf_achievement, cycle_type, sl_anchor, tier, side, entry, sl, tp, rr,
                status, execution_status, discipline_tag, actual_r,
                COALESCE(source, 'LIVE') AS source
         FROM user_trades
@@ -596,6 +603,25 @@ with tab_journal:
     pm3.metric("Last 90d WR", f"{d90_b['win_rate_pct']:.1f}%", f"{d90_b['net_r']:+.2f}R")
     pm4.metric("Rule-Followed vs Broken", f"{rf_b['win_rate_pct']:.1f}% / {rb_b['win_rate_pct']:.1f}%", f"{rf_b['net_r']:+.1f}R vs {rb_b['net_r']:+.1f}R")
     pm5.metric("Emotional Skips", f"{emo_skips}", "LIVE only" if live_only else "ALL rows")
+
+    # 3-State Execution Breakdown (State A vs State B vs State C)
+    state_stats_rows = personal_state_stats_live if live_only else personal_state_stats_all
+    if state_stats_rows:
+        st.markdown("#### Performance by Execution State (State A vs. State B vs. State C)")
+        state_table = [
+            {
+                "State": r["label"],
+                "Code": r["setup_state"],
+                "Trades": r["total_trades"],
+                "Avg R:R": f"{r['avg_rr']:.2f}:1" if r["avg_rr"] > 0 else "N/A",
+                "All-Time WR": f"{r['all_time']['win_rate_pct']:.1f}% ({r['all_time']['wins']}W/{r['all_time']['losses']}L)",
+                "All-Time Net R": f"{r['all_time']['net_r']:+.2f}R",
+                "90d WR": f"{r['last_90d']['win_rate_pct']:.1f}% ({r['last_90d']['wins']}W/{r['last_90d']['losses']}L)",
+                "90d Net R": f"{r['last_90d']['net_r']:+.2f}R",
+            }
+            for r in state_stats_rows
+        ]
+        st.dataframe(pd.DataFrame(state_table), use_container_width=True, hide_index=True)
 
     filtered_trades = (
         [t for t in personal_trades if str(t.get("source") or "LIVE").upper() == "LIVE"]

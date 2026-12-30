@@ -55,6 +55,13 @@ SESSION_ORDER = ("Asian", "London", "New York", "Off-Hours / Rollover")
 
 DEFAULT_SCAN_SECRET_KEY = "ict-smc-scan-7f9c2a8b"
 SCAN_COOLDOWN_SECONDS = 60.0
+MIN_RR_FILTER = 3.0
+VALID_SETUP_STATES = (
+    "STATE_A_HTF_ACH",
+    "STATE_B_NO_ACH_MSS",
+    "STATE_C_PYRAMID",
+)
+VALID_SL_ANCHORS = ("15M_OB", "1H_OB")
 _scan_lock = threading.Lock()
 _scan_running = False
 _last_scan_started_ts = 0.0
@@ -161,6 +168,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("execution_status", "ALTER TABLE trades ADD COLUMN execution_status TEXT DEFAULT 'EXECUTED'"),
             ("discipline_tag", "ALTER TABLE trades ADD COLUMN discipline_tag TEXT DEFAULT 'UNAUDITED'"),
             ("actual_r", "ALTER TABLE trades ADD COLUMN actual_r REAL"),
+            ("setup_state", "ALTER TABLE trades ADD COLUMN setup_state TEXT"),
+            ("htf_achievement", "ALTER TABLE trades ADD COLUMN htf_achievement INTEGER"),
+            ("ltf_achievement", "ALTER TABLE trades ADD COLUMN ltf_achievement INTEGER"),
+            ("cycle_type", "ALTER TABLE trades ADD COLUMN cycle_type TEXT"),
+            ("sl_anchor", "ALTER TABLE trades ADD COLUMN sl_anchor TEXT"),
         )
         for col_name, ddl in migrations:
             if col_name not in existing_cols:
@@ -223,10 +235,20 @@ def init_db(db_path: Path = DB_PATH) -> None:
             for row in conn.execute("PRAGMA table_info(user_trades)").fetchall()
         }
         added_source_col = False
-        if "source" not in ut_cols:
-            conn.execute("ALTER TABLE user_trades ADD COLUMN source TEXT DEFAULT 'LIVE'")
-            added_source_col = True
-            logger.info("Migrated user_trades table: added column 'source'")
+        ut_migrations = (
+            ("source", "ALTER TABLE user_trades ADD COLUMN source TEXT DEFAULT 'LIVE'"),
+            ("setup_state", "ALTER TABLE user_trades ADD COLUMN setup_state TEXT"),
+            ("htf_achievement", "ALTER TABLE user_trades ADD COLUMN htf_achievement INTEGER"),
+            ("ltf_achievement", "ALTER TABLE user_trades ADD COLUMN ltf_achievement INTEGER"),
+            ("cycle_type", "ALTER TABLE user_trades ADD COLUMN cycle_type TEXT"),
+            ("sl_anchor", "ALTER TABLE user_trades ADD COLUMN sl_anchor TEXT"),
+        )
+        for col_name, ddl in ut_migrations:
+            if col_name not in ut_cols:
+                conn.execute(ddl)
+                if col_name == "source":
+                    added_source_col = True
+                logger.info("Migrated user_trades table: added column '%s'", col_name)
 
         # Mark the 112 pre-existing migrated backtest rows (id 1..142) as 'BACKTEST'
         if added_source_col:
@@ -357,6 +379,168 @@ def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
         "last_90d": last_90d,
         "formatted": f"{all_str} | {d90_str}",
     }
+
+
+def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """
+    Compute All-Time and Last 90-Day win rates, average R:R, and net R
+    segmented by 3-state execution logic (`setup_state`).
+    Historical rows without `setup_state` are grouped as `LEGACY_UNCLASSIFIED`.
+    """
+    rows = conn.execute(
+        """
+        SELECT DISTINCT COALESCE(NULLIF(TRIM(setup_state), ''), 'LEGACY_UNCLASSIFIED') AS state_key
+        FROM trades
+        ORDER BY
+            CASE COALESCE(NULLIF(TRIM(setup_state), ''), 'LEGACY_UNCLASSIFIED')
+                WHEN 'STATE_A_HTF_ACH' THEN 1
+                WHEN 'STATE_B_NO_ACH_MSS' THEN 2
+                WHEN 'STATE_C_PYRAMID' THEN 3
+                ELSE 4
+            END
+        """
+    ).fetchall()
+
+    ordered_keys = list(VALID_SETUP_STATES)
+    for r in rows:
+        k = str(r["state_key"])
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
+    results: List[Dict[str, Any]] = []
+    for state_key in ordered_keys:
+        if state_key == "LEGACY_UNCLASSIFIED":
+            all_rows = conn.execute(
+                """
+                SELECT status, rr, actual_r FROM trades
+                WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
+                  AND status IN ('WIN', 'LOSS', 'BE')
+                """
+            ).fetchall()
+            d90_rows = conn.execute(
+                """
+                SELECT status, rr, actual_r FROM trades
+                WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
+                  AND status IN ('WIN', 'LOSS', 'BE')
+                  AND datetime(timestamp) >= datetime('now', '-90 days')
+                """
+            ).fetchall()
+            avg_rr_row = conn.execute(
+                """
+                SELECT AVG(rr) AS avg_rr FROM trades
+                WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
+                  AND status IN ('WIN', 'LOSS')
+                """
+            ).fetchone()
+            open_cnt = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM trades
+                WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
+                  AND status = 'OPEN'
+                """
+            ).fetchone()["cnt"]
+        else:
+            all_rows = conn.execute(
+                """
+                SELECT status, rr, actual_r FROM trades
+                WHERE setup_state = ? AND status IN ('WIN', 'LOSS', 'BE')
+                """,
+                (state_key,),
+            ).fetchall()
+            d90_rows = conn.execute(
+                """
+                SELECT status, rr, actual_r FROM trades
+                WHERE setup_state = ?
+                  AND status IN ('WIN', 'LOSS', 'BE')
+                  AND datetime(timestamp) >= datetime('now', '-90 days')
+                """,
+                (state_key,),
+            ).fetchall()
+            avg_rr_row = conn.execute(
+                """
+                SELECT AVG(rr) AS avg_rr FROM trades
+                WHERE setup_state = ? AND status IN ('WIN', 'LOSS')
+                """,
+                (state_key,),
+            ).fetchone()
+            open_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM trades WHERE setup_state = ? AND status = 'OPEN'",
+                (state_key,),
+            ).fetchone()["cnt"]
+
+        all_b = _bucket_from_rows(all_rows)
+        d90_b = _bucket_from_rows(d90_rows)
+        avg_rr = round(float(avg_rr_row["avg_rr"] or 0.0), 2)
+        results.append({
+            "setup_state": state_key,
+            "label": alert_worker.SETUP_STATE_LABELS.get(state_key, "Legacy / Unclassified"),
+            "open_trades": int(open_cnt or 0),
+            "avg_rr": avg_rr,
+            "all_time": all_b,
+            "last_90d": d90_b,
+        })
+    return results
+
+
+def get_user_setup_state_win_rates(
+    conn: sqlite3.Connection,
+    user_id: str,
+    source: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Isolated per-user win-rate breakdown segmented by `setup_state`."""
+    uid = str(user_id)
+    src_clause = " AND COALESCE(source, 'LIVE') = ?" if source else ""
+    src_params: tuple[Any, ...] = (source,) if source else ()
+
+    results: List[Dict[str, Any]] = []
+    for state_key in (*VALID_SETUP_STATES, "LEGACY_UNCLASSIFIED"):
+        if state_key == "LEGACY_UNCLASSIFIED":
+            state_clause = "(setup_state IS NULL OR TRIM(setup_state) = '')"
+            base_params: tuple[Any, ...] = (uid,) + src_params
+        else:
+            state_clause = "setup_state = ?"
+            base_params = (uid, state_key) + src_params
+
+        all_rows = conn.execute(
+            f"""
+            SELECT status, rr, actual_r FROM user_trades
+            WHERE user_id = ? AND {state_clause}{src_clause}
+              AND status IN ('WIN', 'LOSS', 'BE')
+            """,
+            base_params,
+        ).fetchall()
+        d90_rows = conn.execute(
+            f"""
+            SELECT status, rr, actual_r FROM user_trades
+            WHERE user_id = ? AND {state_clause}{src_clause}
+              AND status IN ('WIN', 'LOSS', 'BE')
+              AND datetime(timestamp) >= datetime('now', '-90 days')
+            """,
+            base_params,
+        ).fetchall()
+        total_cnt = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM user_trades WHERE user_id = ? AND {state_clause}{src_clause}",
+            base_params,
+        ).fetchone()["cnt"]
+        avg_rr_row = conn.execute(
+            f"""
+            SELECT AVG(rr) AS avg_rr FROM user_trades
+            WHERE user_id = ? AND {state_clause}{src_clause}
+              AND status IN ('WIN', 'LOSS')
+            """,
+            base_params,
+        ).fetchone()
+        if state_key == "LEGACY_UNCLASSIFIED" and int(total_cnt or 0) == 0:
+            continue
+        results.append({
+            "setup_state": state_key,
+            "label": alert_worker.SETUP_STATE_LABELS.get(state_key, "Legacy / Unclassified"),
+            "total_trades": int(total_cnt or 0),
+            "avg_rr": round(float(avg_rr_row["avg_rr"] or 0.0), 2),
+            "all_time": _bucket_from_rows(all_rows),
+            "last_90d": _bucket_from_rows(d90_rows),
+        })
+    return results
 
 
 def get_session_stats(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
@@ -943,17 +1127,153 @@ class WebhookPayload(BaseModel):
     action: str = Field(..., description="NEW_TRADE or CLOSE_CHECK")
     symbol: Optional[str] = Field(default="XAUUSD")
     setup: Optional[str] = None
+    setup_type: Optional[str] = None
+    setup_state: Optional[str] = Field(
+        default=None,
+        description="STATE_A_HTF_ACH | STATE_B_NO_ACH_MSS | STATE_C_PYRAMID",
+    )
     tier: Optional[str] = Field(default="Standard")
     side: Optional[str] = None
     entry: Optional[float] = None
     sl: Optional[float] = None
+    sl_price: Optional[float] = None
     tp: Optional[float] = None
     rr: Optional[float] = None
+    htf_achievement: Optional[bool] = None
+    ltf_achievement: Optional[bool] = None
+    cycle_type: Optional[str] = None
+    sl_anchor: Optional[str] = None
+    mss_1h_confirmed: Optional[bool] = None
     high: Optional[float] = None
     low: Optional[float] = None
     close: Optional[float] = None
     timestamp: Optional[str] = None
     notify: bool = Field(default=True, description="Set false for dry-run tests without Telegram/Gemini calls.")
+
+
+def validate_3state_trade_payload(
+    payload: WebhookPayload,
+    setup: str,
+    side: str,
+    entry: float,
+    sl: float,
+    tp: float,
+) -> Dict[str, Any]:
+    """
+    Strictly validate and normalize incoming NEW_TRADE payloads against the
+    3-State Achievement & Cycle Continuation state machine:
+      - STATE_A_HTF_ACH:    htf_achievement == true; direct 1H -> 15m OB DE (15M_OB anchor)
+      - STATE_B_NO_ACH_MSS: htf_achievement == false; REQUIRES 1H disp/MSS + 1H_OB SL anchor + >= 3:1 R:R
+      - STATE_C_PYRAMID:    CONTINUATION_PYRAMID scale-in; REQUIRES ltf_achievement == true
+    """
+    setup_u = setup.upper()
+    raw_state = (payload.setup_state or "").strip().upper()
+    raw_type = (payload.setup_type or "").strip().upper()
+
+    if raw_state and raw_state not in VALID_SETUP_STATES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid setup_state '{raw_state}'. Expected one of: {', '.join(VALID_SETUP_STATES)}.",
+        )
+
+    # Infer state only when caller omits setup_state (backwards compatibility)
+    if not raw_state:
+        if raw_type == "CONTINUATION_PYRAMID" or "PYRAMID" in setup_u:
+            raw_state = "STATE_C_PYRAMID"
+        elif payload.htf_achievement is False:
+            raw_state = "STATE_B_NO_ACH_MSS"
+        else:
+            raw_state = "STATE_A_HTF_ACH"
+
+    htf_ach = payload.htf_achievement
+    ltf_ach = payload.ltf_achievement
+    mss_1h = payload.mss_1h_confirmed
+    cycle_type = (payload.cycle_type or "NONE").strip().upper() or "NONE"
+    sl_anchor = (payload.sl_anchor or "").strip().upper()
+
+    if raw_state == "STATE_A_HTF_ACH":
+        if htf_ach is False:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "REJECTED: htf_achievement is false — direct entry (STATE_A_HTF_ACH) is blocked. "
+                    "Require 1H Displacement/MSS first and submit as STATE_B_NO_ACH_MSS."
+                ),
+            )
+        htf_ach = True if htf_ach is None else bool(htf_ach)
+        ltf_ach = bool(ltf_ach) if ltf_ach is not None else False
+        setup_type = raw_type or "INITIAL_REVERSAL"
+        sl_anchor = sl_anchor if sl_anchor in VALID_SL_ANCHORS else "15M_OB"
+
+    elif raw_state == "STATE_B_NO_ACH_MSS":
+        if htf_ach is True:
+            raise HTTPException(
+                status_code=400,
+                detail="State mismatch: STATE_B_NO_ACH_MSS expects htf_achievement == false.",
+            )
+        # Strict check: reject any htf_achievement == false setup lacking confirmed 1H displacement/MSS
+        has_mss_hint = ("1H_MSS" in setup_u) or ("1H_DISP" in setup_u)
+        if mss_1h is False or (mss_1h is None and not has_mss_hint):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "REJECTED: HTF Achievement is false and 1H Displacement/MSS is NOT confirmed. "
+                    "Do not trigger a direct entry on the initial tap."
+                ),
+            )
+        htf_ach = False
+        ltf_ach = bool(ltf_ach) if ltf_ach is not None else False
+        mss_1h = True
+        setup_type = raw_type or "MSS_REVERSAL"
+        # Enforce 1H OB stop-loss anchor for State B
+        sl_anchor = "1H_OB"
+
+    else:  # STATE_C_PYRAMID
+        if ltf_ach is False:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "REJECTED: STATE_C_PYRAMID requires local LTF Achievement "
+                    "(ltf_achievement == true breaking a local swing or trendline)."
+                ),
+            )
+        htf_ach = bool(htf_ach) if htf_ach is not None else False
+        ltf_ach = True
+        setup_type = "CONTINUATION_PYRAMID"
+        sl_anchor = sl_anchor if sl_anchor in VALID_SL_ANCHORS else "15M_OB"
+        if cycle_type == "NONE":
+            cycle_type = "CONTINUATION"
+
+    # Directional stop-loss sanity & risk-reward computation using enforced anchor
+    risk = abs(entry - sl)
+    if risk <= 0:
+        raise HTTPException(status_code=400, detail="Invalid risk: entry and stop-loss cannot be equal.")
+    if side == "LONG" and sl >= entry:
+        raise HTTPException(status_code=400, detail=f"Invalid LONG SL ({sl}) >= entry ({entry}).")
+    if side == "SHORT" and sl <= entry:
+        raise HTTPException(status_code=400, detail=f"Invalid SHORT SL ({sl}) <= entry ({entry}).")
+
+    computed_rr = round(abs(tp - entry) / risk, 2)
+    # Enforce minimum 3:1 R:R filter strictly for STATE_B_NO_ACH_MSS (computed from 1H OB SL anchor)
+    if raw_state == "STATE_B_NO_ACH_MSS" and computed_rr < MIN_RR_FILTER:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"REJECTED: STATE_B_NO_ACH_MSS R:R ({computed_rr:.2f}:1) using 1H_OB SL anchor ({sl}) "
+                f"is below the minimum {MIN_RR_FILTER:.1f}:1 filter."
+            ),
+        )
+
+    return {
+        "setup_state": raw_state,
+        "setup_type": setup_type,
+        "htf_achievement": bool(htf_ach),
+        "ltf_achievement": bool(ltf_ach),
+        "cycle_type": cycle_type,
+        "sl_anchor": sl_anchor,
+        "mss_1h_confirmed": bool(mss_1h) if mss_1h is not None else False,
+        "computed_rr": computed_rr,
+    }
 
 
 # ------------------------------------------------------------------------------
@@ -994,6 +1314,7 @@ def stats(user_id: Optional[str] = None) -> Dict[str, Any]:
 
         rows = conn.execute("SELECT DISTINCT setup FROM trades ORDER BY setup").fetchall()
         by_setup = [get_setup_win_rates(conn, r["setup"]) for r in rows]
+        by_setup_state = get_setup_state_win_rates(conn)
         by_session = get_session_stats(conn)
         summary = get_overall_and_discipline_stats(conn)
         open_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades WHERE status = 'OPEN'").fetchone()["cnt"]
@@ -1006,6 +1327,7 @@ def stats(user_id: Optional[str] = None) -> Dict[str, Any]:
         "all_time": summary["all_time"],
         "last_90d": summary["last_90d"],
         "discipline": summary["discipline"],
+        "setup_states": by_setup_state,
         "setups": by_setup,
         "sessions": by_session,
         "users": users_summary,
@@ -1112,13 +1434,14 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
     symbol = (payload.symbol or "XAUUSD").strip().upper()
 
     if action == "NEW_TRADE":
+        sl_input = payload.sl_price if payload.sl_price is not None else payload.sl
         missing = [
             name
             for name, val in [
                 ("setup", payload.setup),
                 ("side", payload.side),
                 ("entry", payload.entry),
-                ("sl", payload.sl),
+                ("sl/sl_price", sl_input),
                 ("tp", payload.tp),
             ]
             if val is None or (isinstance(val, str) and not val.strip())
@@ -1136,11 +1459,21 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"Invalid side '{side}'. Expected LONG or SHORT.")
 
         entry = float(payload.entry)
-        sl = float(payload.sl)
+        sl = float(sl_input)
         tp = float(payload.tp)
-        risk = abs(entry - sl)
-        computed_rr = round(abs(tp - entry) / risk, 2) if risk > 0 else 0.0
-        rr = round(float(payload.rr), 2) if payload.rr is not None else computed_rr
+
+        state_info = validate_3state_trade_payload(payload, setup=setup, side=side, entry=entry, sl=sl, tp=tp)
+        setup_state = state_info["setup_state"]
+        setup_type = state_info["setup_type"]
+        htf_achievement = state_info["htf_achievement"]
+        ltf_achievement = state_info["ltf_achievement"]
+        cycle_type = state_info["cycle_type"]
+        sl_anchor = state_info["sl_anchor"]
+        mss_1h_confirmed = state_info["mss_1h_confirmed"]
+        computed_rr = state_info["computed_rr"]
+
+        # For STATE_B_NO_ACH_MSS, always use the R:R computed from the enforced 1H_OB SL anchor
+        rr = computed_rr if (setup_state == "STATE_B_NO_ACH_MSS" or payload.rr is None) else round(float(payload.rr), 2)
         ts = payload.timestamp.strip() if payload.timestamp else utc_iso_now()
         session_info = classify_ist_session(ts)
 
@@ -1148,10 +1481,16 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             win_rates = get_setup_win_rates(conn, setup)
             cur = conn.execute(
                 """
-                INSERT INTO trades (timestamp, symbol, setup, tier, side, entry, sl, tp, rr, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                INSERT INTO trades (
+                    timestamp, symbol, setup, tier, side, entry, sl, tp, rr, status,
+                    setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)
                 """,
-                (ts, symbol, setup, tier, side, entry, sl, tp, rr),
+                (
+                    ts, symbol, setup, tier, side, entry, sl, tp, rr,
+                    setup_state, int(htf_achievement), int(ltf_achievement), cycle_type, sl_anchor,
+                ),
             )
             trade_id = cur.lastrowid
 
@@ -1164,13 +1503,15 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                     """
                     INSERT OR IGNORE INTO user_trades (
                         signal_id, user_id, user_name, timestamp, symbol, setup, tier,
-                        side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r, source
+                        side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r, source,
+                        setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE')
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE', ?, ?, ?, ?, ?)
                     """,
                     (
                         trade_id, u["user_id"], u["user_name"], ts, symbol,
                         setup, tier, side, entry, sl, tp, rr,
+                        setup_state, int(htf_achievement), int(ltf_achievement), cycle_type, sl_anchor,
                     ),
                 )
 
@@ -1183,6 +1524,27 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "events": [],
             "summary": "",
         }
+        telegram_preview = alert_worker.format_webhook_alert_message(
+            symbol=symbol,
+            setup=setup,
+            tier=tier,
+            side=side,
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            rr=rr,
+            win_rate_summary=win_rates["formatted"],
+            ai_note="",
+            session=session_info["label"],
+            news_warning=news_warning,
+            signal_id=int(trade_id),
+            setup_state=setup_state,
+            setup_type=setup_type,
+            htf_achievement=htf_achievement,
+            ltf_achievement=ltf_achievement,
+            cycle_type=cycle_type,
+            sl_anchor=sl_anchor,
+        )
 
         if payload.notify:
             try:
@@ -1204,6 +1566,12 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 rr=rr,
                 win_rate_summary=win_rates["formatted"],
                 news_warning=news_warning,
+                setup_state=setup_state,
+                setup_type=setup_type,
+                htf_achievement=htf_achievement,
+                ltf_achievement=ltf_achievement,
+                cycle_type=cycle_type,
+                sl_anchor=sl_anchor,
             )
             telegram_sent, telegram_detail = alert_worker.send_webhook_alert(
                 symbol=symbol,
@@ -1222,6 +1590,12 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 has_history=(win_rates["all_time"]["total"] > 0 or win_rates["last_90d"]["total"] > 0),
                 news_warning=news_warning,
                 signal_id=int(trade_id),
+                setup_state=setup_state,
+                setup_type=setup_type,
+                htf_achievement=htf_achievement,
+                ltf_achievement=ltf_achievement,
+                cycle_type=cycle_type,
+                sl_anchor=sl_anchor,
             )
 
         return {
@@ -1231,10 +1605,18 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "session": session_info,
             "symbol": symbol,
             "setup": setup,
+            "setup_type": setup_type,
+            "setup_state": setup_state,
+            "htf_achievement": htf_achievement,
+            "ltf_achievement": ltf_achievement,
+            "cycle_type": cycle_type,
+            "sl_anchor": sl_anchor,
+            "mss_1h_confirmed": mss_1h_confirmed,
             "tier": tier,
             "side": side,
             "entry": entry,
             "sl": sl,
+            "sl_price": sl,
             "tp": tp,
             "rr": rr,
             "status": "OPEN",
@@ -1243,6 +1625,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "ai_note": ai_note,
             "telegram_sent": telegram_sent,
             "telegram_detail": telegram_detail,
+            "telegram_preview": telegram_preview,
         }
 
     if action == "CLOSE_CHECK":

@@ -12,12 +12,33 @@ atrMult1        = input.float(1.2, "1-Candle Disp ATR Mult", minval=0.5, step=0.
 atrMult2        = input.float(1.6, "2-Candle Disp ATR Mult", minval=0.8, step=0.1, group="SMC Detection")
 swingLeft       = input.int(3, "15m MSS Swing Left Bars", minval=2, maxval=15, group="SMC Detection")
 swingRight      = input.int(1, "15m MSS Swing Right Bars", minval=1, maxval=5, group="SMC Detection")
+tlLookback      = input.int(20, "Trendline Swing Lookback", minval=8, maxval=60, group="SMC Detection")
 maxActiveObs    = input.int(3, "Max Active OBs per TF/Side", minval=1, maxval=5, group="SMC Detection")
 showVisuals     = input.bool(true, "Draw OB Zones & Signals", group="Display")
 
 // ============================================================================
-// Helper: Standard ICT Displacement + FVG + Latest OB Event + HTF Swing Levels
-// Returns: [bTop, bBot, bTime, sTop, sBot, sTime, dispDir, swHigh, swLow]
+// Helper: Structural Swing / Trendline Achievement Check
+// Evaluates whether price broke a preceding swing high/low OR a falling/rising
+// pivot trendline (proxy via linear extrapolation of last two pivot extremes).
+// ============================================================================
+f_check_achievement(bool isBull, float swH, float swL, float prevPh, int prevPhBar, float curPh, int curPhBar, float prevPl, int prevPlBar, float curPl, int curPlBar) =>
+    bool swingBreak = isBull ? (not na(swH) and close > swH) : (not na(swL) and close < swL)
+    bool tlBreak = false
+    if isBull
+        if not na(prevPh) and not na(curPh) and curPhBar > prevPhBar and curPh < prevPh
+            float slope = (curPh - prevPh) / float(curPhBar - prevPhBar)
+            float tlVal = curPh + slope * float(bar_index - curPhBar)
+            tlBreak := close > tlVal
+    else
+        if not na(prevPl) and not na(curPl) and curPlBar > prevPlBar and curPl > prevPl
+            float slope = (curPl - prevPl) / float(curPlBar - prevPlBar)
+            float tlVal = curPl + slope * float(bar_index - curPlBar)
+            tlBreak := close < tlVal
+    swingBreak or tlBreak
+
+// ============================================================================
+// Helper: Standard ICT Displacement + FVG + Latest OB Event + Achievement
+// Returns: [bTop, bBot, bTime, bAch, sTop, sBot, sTime, sAch, dispDir, swH, swL]
 // ============================================================================
 f_htf_ob_event() =>
     float atrVal = ta.atr(14)
@@ -30,12 +51,40 @@ f_htf_ob_event() =>
     bool isBullDisp = bull1 or bull2
     bool isBearDisp = bear1 or bear2
 
+    float htfPh = ta.pivothigh(high, 3, 1)
+    float htfPl = ta.pivotlow(low, 3, 1)
+    var float swH     = na
+    var float prevSwH = na
+    var int   swHBar  = na
+    var int   prevSwHBar = na
+    var float swL     = na
+    var float prevSwL = na
+    var int   swLBar  = na
+    var int   prevSwLBar = na
+
+    if not na(htfPh)
+        prevSwH    := swH
+        prevSwHBar := swHBar
+        swH        := htfPh
+        swHBar     := bar_index - 1
+    if not na(htfPl)
+        prevSwL    := swL
+        prevSwLBar := swLBar
+        swL        := htfPl
+        swLBar     := bar_index - 1
+
+    // Achievement on the current impulse bar (breaks prior swing level or descending/ascending trendline)
+    bool bullAchNow = f_check_achievement(true, swH, swL, prevSwH, prevSwHBar, swH, swHBar, prevSwL, prevSwLBar, swL, swLBar)
+    bool bearAchNow = f_check_achievement(false, swH, swL, prevSwH, prevSwHBar, swH, swHBar, prevSwL, prevSwLBar, swL, swLBar)
+
     var float lastBullTop  = na
     var float lastBullBot  = na
     var int   lastBullTime = na
+    var bool  lastBullAch  = false
     var float lastBearTop  = na
     var float lastBearBot  = na
     var int   lastBearTime = na
+    var bool  lastBearAch  = false
 
     // Bullish OB: last bearish candle before the displacement leg (look back 1-3 bars)
     if isBullDisp
@@ -43,14 +92,20 @@ f_htf_ob_event() =>
             lastBullTop  := high[1]
             lastBullBot  := low[1]
             lastBullTime := time[1]
+            lastBullAch  := bullAchNow
         else if close[2] < open[2]
             lastBullTop  := high[2]
             lastBullBot  := low[2]
             lastBullTime := time[2]
+            lastBullAch  := bullAchNow
         else if close[3] < open[3]
             lastBullTop  := high[3]
             lastBullBot  := low[3]
             lastBullTime := time[3]
+            lastBullAch  := bullAchNow
+    else if bullAchNow and not na(lastBullTime)
+        // Impulse leg originating from the latest OB subsequently broke structure/trendline
+        lastBullAch := true
 
     // Bearish OB: last bullish candle before the displacement leg (look back 1-3 bars)
     if isBearDisp
@@ -58,27 +113,23 @@ f_htf_ob_event() =>
             lastBearTop  := high[1]
             lastBearBot  := low[1]
             lastBearTime := time[1]
+            lastBearAch  := bearAchNow
         else if close[2] > open[2]
             lastBearTop  := high[2]
             lastBearBot  := low[2]
             lastBearTime := time[2]
+            lastBearAch  := bearAchNow
         else if close[3] > open[3]
             lastBearTop  := high[3]
             lastBearBot  := low[3]
             lastBearTime := time[3]
+            lastBearAch  := bearAchNow
+    else if bearAchNow and not na(lastBearTime)
+        lastBearAch := true
 
     int dispDir = isBullDisp ? 1 : (isBearDisp ? -1 : 0)
 
-    float htfPh = ta.pivothigh(high, 3, 1)
-    float htfPl = ta.pivotlow(low, 3, 1)
-    var float swH = na
-    var float swL = na
-    if not na(htfPh)
-        swH := htfPh
-    if not na(htfPl)
-        swL := htfPl
-
-    [lastBullTop, lastBullBot, lastBullTime, lastBearTop, lastBearBot, lastBearTime, dispDir, swH, swL]
+    [lastBullTop, lastBullBot, lastBullTime, lastBullAch, lastBearTop, lastBearBot, lastBearTime, lastBearAch, dispDir, swH, swL]
 
 // ============================================================================
 // Helper: Auto HTF Bias via Liquidity Sweep (PDH/PDL, PWH/PWL, or swing)
@@ -170,7 +221,6 @@ f_auto_htf_bias() =>
     else if bullEvent and bearEvent
         autoBias := 0
 
-    // Fallback to recent HTF displacement structure if still neutral
     if autoBias == 0
         if isBullDisp and not isBearDisp
             autoBias := 1
@@ -182,14 +232,15 @@ f_auto_htf_bias() =>
 // ============================================================================
 // Multi-Timeframe Security Fetches (non-repainting confirmed bars)
 // ============================================================================
-[r30BullT, r30BullB, r30BullTime, r30BearT, r30BearB, r30BearTime, disp30, sw30H, sw30L] = request.security(syminfo.tickerid, "30", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
-[r1hBullT, r1hBullB, r1hBullTime, r1hBearT, r1hBearB, r1hBearTime, disp1h, sw1hH, sw1hL] = request.security(syminfo.tickerid, "60", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
-[r4hBullT, r4hBullB, r4hBullTime, r4hBearT, r4hBearB, r4hBearTime, disp4h, sw4hH, sw4hL] = request.security(syminfo.tickerid, "240", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
+[r10BullT, r10BullB, r10BullTime, r10BullAch, r10BearT, r10BearB, r10BearTime, r10BearAch, disp10, sw10H, sw10L] = request.security(syminfo.tickerid, "10", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
+[r1hBullT, r1hBullB, r1hBullTime, r1hBullAch, r1hBearT, r1hBearB, r1hBearTime, r1hBearAch, disp1h, sw1hH, sw1hL] = request.security(syminfo.tickerid, "60", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
+[r4hBullT, r4hBullB, r4hBullTime, r4hBullAch, r4hBearT, r4hBearB, r4hBearTime, r4hBearAch, disp4h, sw4hH, sw4hL] = request.security(syminfo.tickerid, "240", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
+[rDBullT,  rDBullB,  rDBullTime,  rDBullAch,  rDBearT,  rDBearB,  rDBearTime,  rDBearAch,  dispD,  swDH,  swDL]  = request.security(syminfo.tickerid, "D",   f_htf_ob_event(), lookahead=barmerge.lookahead_off)
 
-autoDailyBias  = request.security(syminfo.tickerid, "D", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
-autoWeeklyBias = request.security(syminfo.tickerid, "W", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
+autoDailyBias  = request.security(syminfo.tickerid, "D",   f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
+autoWeeklyBias = request.security(syminfo.tickerid, "W",   f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
 auto4hBias     = request.security(syminfo.tickerid, "240", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
-auto1hBias     = request.security(syminfo.tickerid, "60", f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
+auto1hBias     = request.security(syminfo.tickerid, "60",  f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
 
 string autoDailyBiasStr  = autoDailyBias == 1 ? "Bullish" : (autoDailyBias == -1 ? "Bearish" : "None")
 string autoWeeklyBiasStr = autoWeeklyBias == 1 ? "Bullish" : (autoWeeklyBias == -1 ? "Bearish" : "None")
@@ -203,42 +254,52 @@ string weeklyBias = weeklyBiasInput == "Auto" ? autoWeeklyBiasStr : weeklyBiasIn
 [pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead=barmerge.lookahead_off)
 
 // ============================================================================
-// Persistent Multi-OB Arrays on 15m Chart (Up to 3 Active Unmitigated OBs)
-// Invalidated ONLY on full candle body close past distal edge
+// Persistent Multi-OB Arrays on 15m Chart (Up to maxActiveObs per TF/Side)
+// Tracks HTF/LTF achievement flag alongside tapped/fired state.
+// Invalidated ONLY on full candle body close past distal edge.
 // ============================================================================
-var float[] ob30BullTops  = array.new_float()
-var float[] ob30BullBots  = array.new_float()
-var int[]   ob30BullTimes = array.new_int()
-var float[] ob30BearTops  = array.new_float()
-var float[] ob30BearBots  = array.new_float()
-var int[]   ob30BearTimes = array.new_int()
+var float[] ob15BullTops   = array.new_float()
+var float[] ob15BullBots   = array.new_float()
+var int[]   ob15BullTimes  = array.new_int()
+var bool[]  ob15BullAch    = array.new_bool()
+var bool[]  ob15BullFired  = array.new_bool()
+
+var float[] ob15BearTops   = array.new_float()
+var float[] ob15BearBots   = array.new_float()
+var int[]   ob15BearTimes  = array.new_int()
+var bool[]  ob15BearAch    = array.new_bool()
+var bool[]  ob15BearFired  = array.new_bool()
 
 var float[] ob1hBullTops   = array.new_float()
 var float[] ob1hBullBots   = array.new_float()
 var int[]   ob1hBullTimes  = array.new_int()
 var bool[]  ob1hBullTapped = array.new_bool()
 var bool[]  ob1hBullFired  = array.new_bool()
+var bool[]  ob1hBullAch    = array.new_bool()
 
 var float[] ob1hBearTops   = array.new_float()
 var float[] ob1hBearBots   = array.new_float()
 var int[]   ob1hBearTimes  = array.new_int()
 var bool[]  ob1hBearTapped = array.new_bool()
 var bool[]  ob1hBearFired  = array.new_bool()
+var bool[]  ob1hBearAch    = array.new_bool()
 
 var float[] ob4hBullTops   = array.new_float()
 var float[] ob4hBullBots   = array.new_float()
 var int[]   ob4hBullTimes  = array.new_int()
 var bool[]  ob4hBullTapped = array.new_bool()
 var bool[]  ob4hBullFired  = array.new_bool()
+var bool[]  ob4hBullAch    = array.new_bool()
 
 var float[] ob4hBearTops   = array.new_float()
 var float[] ob4hBearBots   = array.new_float()
 var int[]   ob4hBearTimes  = array.new_int()
 var bool[]  ob4hBearTapped = array.new_bool()
 var bool[]  ob4hBearFired  = array.new_bool()
+var bool[]  ob4hBearAch    = array.new_bool()
 
-// Helper: Push unique OB into 30m tracking pool (capped at maxActiveObs)
-f_push_ob_simple(float[] tops, float[] bots, int[] times, float newT, float newB, int newTime) =>
+// Helper: Push unique OB into 15m/10m LTF pool
+f_push_ob_ltf(float[] tops, float[] bots, int[] times, bool[] achs, bool[] fired, float newT, float newB, int newTime, bool newAch) =>
     if not na(newT) and not na(newB) and not na(newTime)
         bool exists = false
         int sz = array.size(times)
@@ -246,17 +307,23 @@ f_push_ob_simple(float[] tops, float[] bots, int[] times, float newT, float newB
             for i = 0 to sz - 1
                 if array.get(times, i) == newTime
                     exists := true
+                    if newAch
+                        array.set(achs, i, true)
         if not exists
             array.push(tops, newT)
             array.push(bots, newB)
             array.push(times, newTime)
+            array.push(achs, newAch)
+            array.push(fired, false)
             if array.size(times) > maxActiveObs
                 array.shift(tops)
                 array.shift(bots)
                 array.shift(times)
+                array.shift(achs)
+                array.shift(fired)
 
-// Helper: Push unique OB into 1H/4H pool with tapped/fired flags
-f_push_ob_state(float[] tops, float[] bots, int[] times, bool[] tapped, bool[] fired, float newT, float newB, int newTime) =>
+// Helper: Push unique OB into 1H/4H pool with tapped/fired/achievement flags
+f_push_ob_state(float[] tops, float[] bots, int[] times, bool[] tapped, bool[] fired, bool[] achs, float newT, float newB, int newTime, bool newAch) =>
     if not na(newT) and not na(newB) and not na(newTime)
         bool exists = false
         int sz = array.size(times)
@@ -264,21 +331,24 @@ f_push_ob_state(float[] tops, float[] bots, int[] times, bool[] tapped, bool[] f
             for i = 0 to sz - 1
                 if array.get(times, i) == newTime
                     exists := true
+                    if newAch
+                        array.set(achs, i, true)
         if not exists
             array.push(tops, newT)
             array.push(bots, newB)
             array.push(times, newTime)
             array.push(tapped, false)
             array.push(fired, false)
+            array.push(achs, newAch)
             if array.size(times) > maxActiveObs
                 array.shift(tops)
                 array.shift(bots)
                 array.shift(times)
                 array.shift(tapped)
                 array.shift(fired)
+                array.shift(achs)
 
-// Helper: Invalidate ONLY on full candle body close past distal edge
-f_prune_ob_simple(float[] tops, float[] bots, int[] times, bool isBull) =>
+f_prune_ob_ltf(float[] tops, float[] bots, int[] times, bool[] achs, bool[] fired, bool isBull) =>
     int sz = array.size(times)
     if sz > 0
         for i = sz - 1 to 0
@@ -287,8 +357,10 @@ f_prune_ob_simple(float[] tops, float[] bots, int[] times, bool isBull) =>
                 array.remove(tops, i)
                 array.remove(bots, i)
                 array.remove(times, i)
+                array.remove(achs, i)
+                array.remove(fired, i)
 
-f_prune_and_tap_ob(float[] tops, float[] bots, int[] times, bool[] tapped, bool[] fired, bool isBull) =>
+f_prune_and_tap_ob(float[] tops, float[] bots, int[] times, bool[] tapped, bool[] fired, bool[] achs, bool isBull) =>
     int sz = array.size(times)
     if sz > 0
         for i = sz - 1 to 0
@@ -301,28 +373,12 @@ f_prune_and_tap_ob(float[] tops, float[] bots, int[] times, bool[] tapped, bool[
                 array.remove(times, i)
                 array.remove(tapped, i)
                 array.remove(fired, i)
+                array.remove(achs, i)
             if not broken and low <= t and high >= b
                 array.set(tapped, i, true)
 
-// Update pools cleanly on every confirmed bar
-if barstate.isconfirmed
-    f_push_ob_simple(ob30BullTops, ob30BullBots, ob30BullTimes, r30BullT, r30BullB, r30BullTime)
-    f_push_ob_simple(ob30BearTops, ob30BearBots, ob30BearTimes, r30BearT, r30BearB, r30BearTime)
-    f_push_ob_state(ob1hBullTops, ob1hBullBots, ob1hBullTimes, ob1hBullTapped, ob1hBullFired, r1hBullT, r1hBullB, r1hBullTime)
-    f_push_ob_state(ob1hBearTops, ob1hBearBots, ob1hBearTimes, ob1hBearTapped, ob1hBearFired, r1hBearT, r1hBearB, r1hBearTime)
-    f_push_ob_state(ob4hBullTops, ob4hBullBots, ob4hBullTimes, ob4hBullTapped, ob4hBullFired, r4hBullT, r4hBullB, r4hBullTime)
-    f_push_ob_state(ob4hBearTops, ob4hBearBots, ob4hBearTimes, ob4hBearTapped, ob4hBearFired, r4hBearT, r4hBearB, r4hBearTime)
-
-    f_prune_ob_simple(ob30BullTops, ob30BullBots, ob30BullTimes, true)
-    f_prune_ob_simple(ob30BearTops, ob30BearBots, ob30BearTimes, false)
-    f_prune_and_tap_ob(ob1hBullTops, ob1hBullBots, ob1hBullTimes, ob1hBullTapped, ob1hBullFired, true)
-    f_prune_and_tap_ob(ob1hBearTops, ob1hBearBots, ob1hBearTimes, ob1hBearTapped, ob1hBearFired, false)
-    f_prune_and_tap_ob(ob4hBullTops, ob4hBullBots, ob4hBullTimes, ob4hBullTapped, ob4hBullFired, true)
-    f_prune_and_tap_ob(ob4hBearTops, ob4hBearBots, ob4hBearTimes, ob4hBearTapped, ob4hBearFired, false)
-
 // ============================================================================
-// 15m Displacement (1-candle > 1.2*ATR + FVG OR 2-candle > 1.6*ATR + FVG)
-// & Responsive MSS (left=3, right=1)
+// 15m Displacement, Swings, Trendline Breaks & LTF Achievement
 // ============================================================================
 atr15        = ta.atr(14)
 fvg15Bull    = (low > high[2]) or (low[1] > high[3])
@@ -334,36 +390,141 @@ ph = ta.pivothigh(high, swingLeft, swingRight)
 pl = ta.pivotlow(low, swingLeft, swingRight)
 
 var float lastSwingHigh = na
+var float prevSwingHigh = na
+var int   lastSwHBar    = na
+var int   prevSwHBar    = na
 var float lastSwingLow  = na
+var float prevSwingLow  = na
+var int   lastSwLBar    = na
+var int   prevSwLBar    = na
+
 if not na(ph)
+    prevSwingHigh := lastSwingHigh
+    prevSwHBar    := lastSwHBar
     lastSwingHigh := ph
+    lastSwHBar    := bar_index - swingRight
 if not na(pl)
+    prevSwingLow := lastSwingLow
+    prevSwLBar   := lastSwLBar
     lastSwingLow := pl
+    lastSwLBar   := bar_index - swingRight
 
 bullMSS = not na(lastSwingHigh) and close > lastSwingHigh
 bearMSS = not na(lastSwingLow)  and close < lastSwingLow
 
-// Helper: Same calendar trading day check
-f_isSameDay(int obTime) =>
-    not na(obTime) and dayofmonth(time) == dayofmonth(obTime) and month(time) == month(obTime) and year(time) == year(obTime)
+ltfBullAchNow = f_check_achievement(true, lastSwingHigh, lastSwingLow, prevSwingHigh, prevSwHBar, lastSwingHigh, lastSwHBar, prevSwingLow, prevSwLBar, lastSwingLow, lastSwLBar)
+ltfBearAchNow = f_check_achievement(false, lastSwingHigh, lastSwingLow, prevSwingHigh, prevSwHBar, lastSwingHigh, lastSwHBar, prevSwingLow, prevSwLBar, lastSwingLow, lastSwLBar)
 
-// Helper: Find active 30m OB distal edge if one exists; otherwise fall back cleanly to parent OB edge
-f_calc_sl(string side, float parentTop, float parentBot) =>
-    float slBase = side == "LONG" ? parentBot : parentTop
-    if side == "LONG"
-        int sz = array.size(ob30BullBots)
-        if sz > 0
-            float best30 = array.get(ob30BullBots, sz - 1)
-            if not na(best30) and best30 < close
-                slBase := math.min(slBase, best30)
-        slBase - slBuffer
-    else
-        int sz = array.size(ob30BearTops)
-        if sz > 0
-            float best30 = array.get(ob30BearTops, sz - 1)
-            if not na(best30) and best30 > close
-                slBase := math.max(slBase, best30)
-        slBase + slBuffer
+// Detect 15m OBs on displacement legs
+float new15BullT = na
+float new15BullB = na
+int new15BullTime = na
+if is15BullDisp
+    if close[1] < open[1]
+        new15BullT := high[1]
+        new15BullB := low[1]
+        new15BullTime := time[1]
+    else if close[2] < open[2]
+        new15BullT := high[2]
+        new15BullB := low[2]
+        new15BullTime := time[2]
+    else if close[3] < open[3]
+        new15BullT := high[3]
+        new15BullB := low[3]
+        new15BullTime := time[3]
+
+float new15BearT = na
+float new15BearB = na
+int new15BearTime = na
+if is15BearDisp
+    if close[1] > open[1]
+        new15BearT := high[1]
+        new15BearB := low[1]
+        new15BearTime := time[1]
+    else if close[2] > open[2]
+        new15BearT := high[2]
+        new15BearB := low[2]
+        new15BearTime := time[2]
+    else if close[3] > open[3]
+        new15BearT := high[3]
+        new15BearB := low[3]
+        new15BearTime := time[3]
+
+// Track 1H MSS / Displacement confirmation flag after an unproven HTF OB tap
+var bool bull1hMssAfterTap = false
+var bool bear1hMssAfterTap = false
+
+bull1hMssNow = (disp1h == 1) or (not na(sw1hH) and close > sw1hH)
+bear1hMssNow = (disp1h == -1) or (not na(sw1hL) and close < sw1hL)
+
+// ============================================================================
+// Cycle Completion Detection (OB_TO_OB, LIQ_TO_LIQ, OB_TO_LIQ, DH_DL_SWEEP)
+// ============================================================================
+bool pdlSweepNow = not na(pdl) and low < pdl and close > pdl
+bool pdhSweepNow = not na(pdh) and high > pdh and close < pdh
+bool pwlSweepNow = not na(pwl) and low < pwl and close > pwl
+bool pwhSweepNow = not na(pwh) and high > pwh and close < pwh
+
+bool bullDailyObTap = not na(rDBullT) and low <= rDBullT and high >= rDBullB
+bool bearDailyObTap = not na(rDBearT) and high >= rDBearB and low <= rDBearT
+
+var string activeCycleType = "NONE"
+var int    cycleDir        = 0
+var int    cycleStartBar   = na
+var float  cycleAnchorExt  = na
+
+if barstate.isconfirmed
+    if pdlSweepNow
+        activeCycleType := "DH_DL_SWEEP"
+        cycleDir        := 1
+        cycleStartBar   := bar_index
+        cycleAnchorExt  := low
+    else if pdhSweepNow
+        activeCycleType := "DH_DL_SWEEP"
+        cycleDir        := -1
+        cycleStartBar   := bar_index
+        cycleAnchorExt  := high
+    else if pwlSweepNow or pwhSweepNow
+        activeCycleType := "LIQ_TO_LIQ"
+        cycleDir        := pwlSweepNow ? 1 : -1
+        cycleStartBar   := bar_index
+        cycleAnchorExt  := pwlSweepNow ? low : high
+    else if bullDailyObTap
+        activeCycleType := (activeCycleType == "DH_DL_SWEEP" or activeCycleType == "LIQ_TO_LIQ") ? "OB_TO_LIQ" : "OB_TO_OB"
+        cycleDir        := 1
+        cycleStartBar   := bar_index
+        cycleAnchorExt  := rDBullB
+    else if bearDailyObTap
+        activeCycleType := (activeCycleType == "DH_DL_SWEEP" or activeCycleType == "LIQ_TO_LIQ") ? "OB_TO_LIQ" : "OB_TO_OB"
+        cycleDir        := -1
+        cycleStartBar   := bar_index
+        cycleAnchorExt  := rDBearT
+
+    // Expire old cycle flags after 48 15m bars (~12h)
+    if not na(cycleStartBar) and (bar_index - cycleStartBar > 48)
+        activeCycleType := "NONE"
+        cycleDir        := 0
+
+    // Update OB pools cleanly
+    f_push_ob_ltf(ob15BullTops, ob15BullBots, ob15BullTimes, ob15BullAch, ob15BullFired, new15BullT, new15BullB, new15BullTime, ltfBullAchNow)
+    f_push_ob_ltf(ob15BearTops, ob15BearBots, ob15BearTimes, ob15BearAch, ob15BearFired, new15BearT, new15BearB, new15BearTime, ltfBearAchNow)
+    f_push_ob_state(ob1hBullTops, ob1hBullBots, ob1hBullTimes, ob1hBullTapped, ob1hBullFired, ob1hBullAch, r1hBullT, r1hBullB, r1hBullTime, r1hBullAch)
+    f_push_ob_state(ob1hBearTops, ob1hBearBots, ob1hBearTimes, ob1hBearTapped, ob1hBearFired, ob1hBearAch, r1hBearT, r1hBearB, r1hBearTime, r1hBearAch)
+    f_push_ob_state(ob4hBullTops, ob4hBullBots, ob4hBullTimes, ob4hBullTapped, ob4hBullFired, ob4hBullAch, r4hBullT, r4hBullB, r4hBullTime, r4hBullAch)
+    f_push_ob_state(ob4hBearTops, ob4hBearBots, ob4hBearTimes, ob4hBearTapped, ob4hBearFired, ob4hBearAch, r4hBearT, r4hBearB, r4hBearTime, r4hBearAch)
+
+    f_prune_ob_ltf(ob15BullTops, ob15BullBots, ob15BullTimes, ob15BullAch, ob15BullFired, true)
+    f_prune_ob_ltf(ob15BearTops, ob15BearBots, ob15BearTimes, ob15BearAch, ob15BearFired, false)
+    f_prune_and_tap_ob(ob1hBullTops, ob1hBullBots, ob1hBullTimes, ob1hBullTapped, ob1hBullFired, ob1hBullAch, true)
+    f_prune_and_tap_ob(ob1hBearTops, ob1hBearBots, ob1hBearTimes, ob1hBearTapped, ob1hBearFired, ob1hBearAch, false)
+    f_prune_and_tap_ob(ob4hBullTops, ob4hBullBots, ob4hBullTimes, ob4hBullTapped, ob4hBullFired, ob4hBullAch, true)
+    f_prune_and_tap_ob(ob4hBearTops, ob4hBearBots, ob4hBearTimes, ob4hBearTapped, ob4hBearFired, ob4hBearAch, false)
+
+    // Track 1H MSS/Displacement confirmation strictly after tap
+    if bull1hMssNow
+        bull1hMssAfterTap := true
+    if bear1hMssNow
+        bear1hMssAfterTap := true
 
 // Helper: Nearest unmitigated opposing liquidity/POI achieving >= minRR, else entry ± risk*minRR
 f_calc_tp(string side, float entry, float sl, float min_rr) =>
@@ -410,21 +571,40 @@ f_calc_tp(string side, float entry, float sl, float min_rr) =>
                 chosen := entry - (risk * min_rr)
     chosen
 
-// Helper: Build JSON payload for NEW_TRADE
-f_trade_json(string setupName, string tierName, string sideStr, float entryP, float slP, float tpP, float rrVal) =>
-    '{"action":"NEW_TRADE","symbol":"' + syminfo.ticker + '","setup":"' + setupName + '","tier":"' + tierName + '","side":"' + sideStr + '","entry":' + str.tostring(entryP, "#.##") + ',"sl":' + str.tostring(slP, "#.##") + ',"tp":' + str.tostring(tpP, "#.##") + ',"rr":' + str.tostring(rrVal, "#.##") + '}'
+// Helper: Find latest active 15m OB matching side; returns [found, top, bot, ach]
+f_latest_15m_ob(bool isBull) =>
+    float[] tops = isBull ? ob15BullTops : ob15BearTops
+    float[] bots = isBull ? ob15BullBots : ob15BearBots
+    bool[]  achs = isBull ? ob15BullAch  : ob15BearAch
+    int sz = array.size(tops)
+    bool found = sz > 0
+    float t = found ? array.get(tops, sz - 1) : na
+    float b = found ? array.get(bots, sz - 1) : na
+    bool  a = found ? array.get(achs, sz - 1) : false
+    [found, t, b, a]
+
+// Helper: Build JSON payload for NEW_TRADE with 3-State Achievement & Cycle Metadata
+f_trade_json(string setupName, string setupType, string setupState, string tierName, string sideStr, float entryP, float slP, float tpP, float rrVal, bool htfAch, bool ltfAch, string cycleType, string slAnchor, bool mss1hConf) =>
+    '{"action":"NEW_TRADE","symbol":"' + syminfo.ticker + '","setup":"' + setupName + '","setup_type":"' + setupType + '","setup_state":"' + setupState + '","tier":"' + tierName + '","side":"' + sideStr + '","entry":' + str.tostring(entryP, "#.##") + ',"sl":' + str.tostring(slP, "#.##") + ',"sl_price":' + str.tostring(slP, "#.##") + ',"tp":' + str.tostring(tpP, "#.##") + ',"rr":' + str.tostring(rrVal, "#.##") + ',"htf_achievement":' + (htfAch ? "true" : "false") + ',"ltf_achievement":' + (ltfAch ? "true" : "false") + ',"cycle_type":"' + cycleType + '","sl_anchor":"' + slAnchor + '","mss_1h_confirmed":' + (mss1hConf ? "true" : "false") + '}'
 
 // ============================================================================
-// Evaluate Daily & Weekly Setups Across Persistent OB Pools
+// Evaluate 3-State Execution Machine on Confirmed 15m Bar Close
 // ============================================================================
-string firedSetup = ""
-string firedTier  = ""
-string firedSide  = ""
-float  firedSL    = na
-float  firedTP    = na
-float  firedRR    = na
+string firedSetup      = ""
+string firedSetupType  = ""
+string firedState      = ""
+string firedTier       = ""
+string firedSide       = ""
+float  firedSL         = na
+float  firedTP         = na
+float  firedRR         = na
+bool   firedHtfAch     = false
+bool   firedLtfAch     = false
+string firedCycleType  = "NONE"
+string firedSlAnchor   = "15M_OB"
+bool   firedMss1h      = false
 
-// 1) DAILY BIAS (checks all unmitigated 1H OBs)
+// --- STATES A & B: Daily/4H POI evaluated across active 1H OB pool ---
 if barstate.isconfirmed and dailyBias != "None"
     bool isDailyBull = dailyBias == "Bullish"
     string dSide = isDailyBull ? "LONG" : "SHORT"
@@ -433,8 +613,11 @@ if barstate.isconfirmed and dailyBias != "None"
     int[]   dTimes  = isDailyBull ? ob1hBullTimes  : ob1hBearTimes
     bool[]  dTapped = isDailyBull ? ob1hBullTapped : ob1hBearTapped
     bool[]  dFired  = isDailyBull ? ob1hBullFired  : ob1hBearFired
-    bool dDispDir   = isDailyBull ? is15BullDisp : is15BearDisp
-    bool dMssDir    = isDailyBull ? bullMSS      : bearMSS
+    bool[]  dAch    = isDailyBull ? ob1hBullAch    : ob1hBearAch
+    bool htfDailyAch = isDailyBull ? rDBullAch : rDBearAch
+    bool h1MssConf   = isDailyBull ? (bull1hMssNow or bull1hMssAfterTap) : (bear1hMssNow or bear1hMssAfterTap)
+    [has15, ob15T, ob15B, ob15Ach] = f_latest_15m_ob(isDailyBull)
+    bool ltfAchFlag = (isDailyBull ? ltfBullAchNow : ltfBearAchNow) or ob15Ach or (isDailyBull ? r10BullAch : r10BearAch)
 
     int dSz = array.size(dTimes)
     if dSz > 0
@@ -443,40 +626,61 @@ if barstate.isconfirmed and dailyBias != "None"
                 break
             if array.get(dFired, i)
                 continue
-            float obT = array.get(dTops, i)
-            float obB = array.get(dBots, i)
-            int obTm  = array.get(dTimes, i)
-            bool tapNow = low <= obT and high >= obB
+            float ob1hT = array.get(dTops, i)
+            float ob1hB = array.get(dBots, i)
+            bool tapNow = low <= ob1hT and high >= ob1hB
             bool wasTapped = array.get(dTapped, i)
-            bool sameDay = f_isSameDay(obTm)
+            bool ob1hHasAch = array.get(dAch, i)
+            bool htfAchNow = htfDailyAch or ob1hHasAch
+            bool tap15Now = has15 and low <= ob15T and high >= ob15B
 
             string candSetup = ""
+            string candType  = "INITIAL_REVERSAL"
+            string candState = ""
             string candTier  = ""
-            if sameDay and tapNow
-                candSetup := "Daily_1H_OB_SameDay_Direct"
-                candTier  := "A+"
-            else if not sameDay and wasTapped and dDispDir
-                candSetup := dMssDir ? "Daily_1H_OB_15m_Disp_MSS" : "Daily_1H_OB_15m_Disp"
-                candTier  := dMssDir ? "A+" : "Standard"
+            string candAnchor = "15M_OB"
+            float  candSL    = na
+
+            // STATE A: HTF Achievement == true -> Direct refinement 1H OB -> 15m OB Direct Entry
+            if htfAchNow and (tapNow or wasTapped) and tap15Now
+                candSetup  := "Daily_1H_OB_15m_DE_StateA"
+                candState  := "STATE_A_HTF_ACH"
+                candTier   := "A+"
+                candAnchor := "15M_OB"
+                candSL     := isDailyBull ? (ob15B - slBuffer) : (ob15T + slBuffer)
+            // STATE B: HTF Achievement == false -> Block initial tap; require 1H Displacement/MSS first
+            // Arm 15m OB Direct Entry with SL strictly beyond 1H OB extreme (+ buffer)
+            else if (not htfAchNow) and wasTapped and h1MssConf and tap15Now
+                candSetup  := "Daily_1H_OB_1H_MSS_15m_DE_StateB"
+                candState  := "STATE_B_NO_ACH_MSS"
+                candTier   := "A+"
+                candAnchor := "1H_OB"
+                candSL     := isDailyBull ? (ob1hB - slBuffer) : (ob1hT + slBuffer)
 
             if candSetup != ""
-                float slPrice = f_calc_sl(dSide, obT, obB)
                 float entryP  = close
-                float risk    = math.abs(entryP - slPrice)
-                bool  slValid = dSide == "LONG" ? (slPrice < entryP) : (slPrice > entryP)
-                float tpPrice = slValid ? f_calc_tp(dSide, entryP, slPrice, minRR) : na
+                float risk    = math.abs(entryP - candSL)
+                bool  slValid = dSide == "LONG" ? (candSL < entryP) : (candSL > entryP)
+                float tpPrice = slValid ? f_calc_tp(dSide, entryP, candSL, minRR) : na
                 float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
 
                 if slValid and rrVal >= minRR
-                    firedSetup := candSetup
-                    firedTier  := candTier
-                    firedSide  := dSide
-                    firedSL    := slPrice
-                    firedTP    := tpPrice
-                    firedRR    := rrVal
+                    firedSetup     := candSetup
+                    firedSetupType := candType
+                    firedState     := candState
+                    firedTier      := candTier
+                    firedSide      := dSide
+                    firedSL        := candSL
+                    firedTP        := tpPrice
+                    firedRR        := rrVal
+                    firedHtfAch    := htfAchNow
+                    firedLtfAch    := ltfAchFlag
+                    firedCycleType := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
+                    firedSlAnchor  := candAnchor
+                    firedMss1h     := h1MssConf
                     array.set(dFired, i, true)
 
-// 2) WEEKLY BIAS (checks all unmitigated 4H OBs -> REQUIRES confirmed 1H displacement; optional 1H/15m MSS)
+// --- WEEKLY 4H OB Check (States A & B) ---
 if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
     bool isWeeklyBull = weeklyBias == "Bullish"
     string wSide = isWeeklyBull ? "LONG" : "SHORT"
@@ -485,10 +689,10 @@ if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
     int[]   wTimes  = isWeeklyBull ? ob4hBullTimes  : ob4hBearTimes
     bool[]  wTapped = isWeeklyBull ? ob4hBullTapped : ob4hBearTapped
     bool[]  wFired  = isWeeklyBull ? ob4hBullFired  : ob4hBearFired
-    bool w1hDispDir = isWeeklyBull ? (disp1h == 1) : (disp1h == -1)
-    bool w1hMss     = isWeeklyBull ? (not na(sw1hH) and close > sw1hH) : (not na(sw1hL) and close < sw1hL)
-    bool w15Mss     = isWeeklyBull ? bullMSS : bearMSS
-    bool wMssAlign  = w1hMss or w15Mss
+    bool[]  wAch    = isWeeklyBull ? ob4hBullAch    : ob4hBearAch
+    bool w1hMssConf = isWeeklyBull ? (disp1h == 1 or (not na(sw1hH) and close > sw1hH)) : (disp1h == -1 or (not na(sw1hL) and close < sw1hL))
+    [has15W, ob15TW, ob15BW, ob15AchW] = f_latest_15m_ob(isWeeklyBull)
+    bool ltfAchW = (isWeeklyBull ? ltfBullAchNow : ltfBearAchNow) or ob15AchW
 
     int wSz = array.size(wTimes)
     if wSz > 0
@@ -497,10 +701,16 @@ if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
                 break
             if array.get(wFired, i)
                 continue
-            if array.get(wTapped, i) and w1hDispDir
-                float obT = array.get(wTops, i)
-                float obB = array.get(wBots, i)
-                float slPrice = f_calc_sl(wSide, obT, obB)
+            bool htfAchW = array.get(wAch, i)
+            float ob4hT = array.get(wTops, i)
+            float ob4hB = array.get(wBots, i)
+            bool tap15W = has15W and low <= ob15TW and high >= ob15BW
+
+            if array.get(wTapped, i) and ((htfAchW and tap15W) or ((not htfAchW) and w1hMssConf))
+                bool use1hAnchor = not htfAchW
+                // For State B, anchor SL strictly beyond the latest opposing/aligned 1H OB extreme (+ buffer)
+                float h1Ext = isWeeklyBull ? (array.size(ob1hBullBots) > 0 ? array.get(ob1hBullBots, array.size(ob1hBullBots) - 1) : ob4hB) : (array.size(ob1hBearTops) > 0 ? array.get(ob1hBearTops, array.size(ob1hBearTops) - 1) : ob4hT)
+                float slPrice = use1hAnchor ? (isWeeklyBull ? (h1Ext - slBuffer) : (h1Ext + slBuffer)) : (isWeeklyBull ? (ob15BW - slBuffer) : (ob15TW + slBuffer))
                 float entryP  = close
                 float risk    = math.abs(entryP - slPrice)
                 bool  slValid = wSide == "LONG" ? (slPrice < entryP) : (slPrice > entryP)
@@ -508,24 +718,95 @@ if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
                 float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
 
                 if slValid and rrVal >= minRR
-                    firedSetup := "Weekly_4H_OB_1H_Disp"
-                    firedTier  := wMssAlign ? "A+" : "A+"
-                    firedSide  := wSide
-                    firedSL    := slPrice
-                    firedTP    := tpPrice
-                    firedRR    := rrVal
+                    firedSetup     := use1hAnchor ? "Weekly_4H_OB_1H_MSS_StateB" : "Weekly_4H_OB_15m_DE_StateA"
+                    firedSetupType := "INITIAL_REVERSAL"
+                    firedState     := use1hAnchor ? "STATE_B_NO_ACH_MSS" : "STATE_A_HTF_ACH"
+                    firedTier      := "A+"
+                    firedSide      := wSide
+                    firedSL        := slPrice
+                    firedTP        := tpPrice
+                    firedRR        := rrVal
+                    firedHtfAch    := htfAchW
+                    firedLtfAch    := ltfAchW
+                    firedCycleType := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
+                    firedSlAnchor  := use1hAnchor ? "1H_OB" : "15M_OB"
+                    firedMss1h     := w1hMssConf
                     array.set(wFired, i, true)
+
+// --- STATE C: Cycle Completion & Continuation Pyramiding ---
+// Non-retracing expansion after DH/DL sweep or OB_TO_OB / LIQ_TO_LIQ / OB_TO_LIQ cycle.
+// Fires scale-in on a 10m or 15m OB showing local LTF Achievement (ltf_achievement == true).
+if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and cycleDir != 0
+    bool isPyrBull = cycleDir == 1
+    string pSide   = isPyrBull ? "LONG" : "SHORT"
+    // Non-retracing check: price remains in expansion away from cycle anchor (shallow pullback)
+    bool expanding = not na(cycleAnchorExt) and (isPyrBull ? (close > cycleAnchorExt and low > cycleAnchorExt) : (close < cycleAnchorExt and high < cycleAnchorExt))
+    // Check 15m OB pool first, then 10m OB with local achievement
+    bool tap10 = isPyrBull ? (not na(r10BullT) and r10BullAch and low <= r10BullT and high >= r10BullB) : (not na(r10BearT) and r10BearAch and high >= r10BearB and low <= r10BearT)
+    float pSlBase = na
+    bool  pFound  = false
+
+    if isPyrBull
+        int sz = array.size(ob15BullTimes)
+        if sz > 0
+            for i = sz - 1 to 0
+                if not array.get(ob15BullFired, i) and array.get(ob15BullAch, i)
+                    float t = array.get(ob15BullTops, i)
+                    float b = array.get(ob15BullBots, i)
+                    if low <= t and high >= b
+                        pFound  := true
+                        pSlBase := b - slBuffer
+                        array.set(ob15BullFired, i, true)
+                        break
+    else
+        int sz = array.size(ob15BearTimes)
+        if sz > 0
+            for i = sz - 1 to 0
+                if not array.get(ob15BearFired, i) and array.get(ob15BearAch, i)
+                    float t = array.get(ob15BearTops, i)
+                    float b = array.get(ob15BearBots, i)
+                    if high >= b and low <= t
+                        pFound  := true
+                        pSlBase := t + slBuffer
+                        array.set(ob15BearFired, i, true)
+                        break
+
+    if (not pFound) and tap10
+        pFound  := true
+        pSlBase := isPyrBull ? (r10BullB - slBuffer) : (r10BearT + slBuffer)
+
+    if expanding and pFound and not na(pSlBase)
+        float entryP  = close
+        float risk    = math.abs(entryP - pSlBase)
+        bool  slValid = pSide == "LONG" ? (pSlBase < entryP) : (pSlBase > entryP)
+        float tpPrice = slValid ? f_calc_tp(pSide, entryP, pSlBase, minRR) : na
+        float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
+
+        if slValid and rrVal >= minRR
+            firedSetup     := "Continuation_Pyramid_" + activeCycleType
+            firedSetupType := "CONTINUATION_PYRAMID"
+            firedState     := "STATE_C_PYRAMID"
+            firedTier      := "A+"
+            firedSide      := pSide
+            firedSL        := pSlBase
+            firedTP        := tpPrice
+            firedRR        := rrVal
+            firedHtfAch    := isPyrBull ? rDBullAch : rDBearAch
+            firedLtfAch    := true
+            firedCycleType := activeCycleType
+            firedSlAnchor  := "15M_OB"
+            firedMss1h     := isPyrBull ? bull1hMssAfterTap : bear1hMssAfterTap
 
 // ============================================================================
 // Emit Webhook Alerts (once per 15m bar close)
 // ============================================================================
 if barstate.isconfirmed and firedSetup != ""
-    string tradePayload = f_trade_json(firedSetup, firedTier, firedSide, close, firedSL, firedTP, firedRR)
+    string tradePayload = f_trade_json(firedSetup, firedSetupType, firedState, firedTier, firedSide, close, firedSL, firedTP, firedRR, firedHtfAch, firedLtfAch, firedCycleType, firedSlAnchor, firedMss1h)
     alert(tradePayload, alert.freq_once_per_bar_close)
 
     if showVisuals
-        color sigColor = firedSide == "LONG" ? color.new(color.green, 0) : color.new(color.red, 0)
-        string lblTxt  = firedSide + " [" + firedTier + "]\n" + firedSetup + "\nSL: " + str.tostring(firedSL, "#.##") + "\nTP: " + str.tostring(firedTP, "#.##") + "\nR:R " + str.tostring(firedRR, "#.##")
+        color sigColor = firedState == "STATE_C_PYRAMID" ? color.new(color.aqua, 0) : (firedSide == "LONG" ? color.new(color.green, 0) : color.new(color.red, 0))
+        string lblTxt  = firedSide + " [" + firedState + "]\n" + firedSetup + "\nHTF Ach:" + (firedHtfAch ? "Y" : "N") + " LTF Ach:" + (firedLtfAch ? "Y" : "N") + "\nSL(" + firedSlAnchor + "): " + str.tostring(firedSL, "#.##") + "\nTP: " + str.tostring(firedTP, "#.##") + " | R:R " + str.tostring(firedRR, "#.##")
         label.new(bar_index, firedSide == "LONG" ? low : high, lblTxt, style=firedSide == "LONG" ? label.style_label_up : label.style_label_down, color=sigColor, textcolor=color.white, size=size.small)
 
 // Send CLOSE_CHECK on every confirmed 15m bar close
@@ -534,7 +815,7 @@ if barstate.isconfirmed
     alert(closePayload, alert.freq_once_per_bar_close)
 
 // ============================================================================
-// Visual Latest Active Order Blocks & Live Bias Status Table
+// Visual Latest Active Order Blocks & Live Bias/State Status Table
 // ============================================================================
 float plot1hT = dailyBias == "Bullish" and array.size(ob1hBullTops) > 0 ? array.get(ob1hBullTops, array.size(ob1hBullTops) - 1) : (dailyBias == "Bearish" and array.size(ob1hBearTops) > 0 ? array.get(ob1hBearTops, array.size(ob1hBearTops) - 1) : na)
 float plot1hB = dailyBias == "Bullish" and array.size(ob1hBullBots) > 0 ? array.get(ob1hBullBots, array.size(ob1hBullBots) - 1) : (dailyBias == "Bearish" and array.size(ob1hBearBots) > 0 ? array.get(ob1hBearBots, array.size(ob1hBearBots) - 1) : na)
@@ -546,7 +827,7 @@ plot(showVisuals ? plot1hB : na, "Daily 1H OB Bottom", color=color.new(color.ora
 plot(showVisuals ? plot4hT : na, "Weekly 4H OB Top", color=color.new(color.purple, 30), linewidth=1, style=plot.style_linebr)
 plot(showVisuals ? plot4hB : na, "Weekly 4H OB Bottom", color=color.new(color.purple, 30), linewidth=1, style=plot.style_linebr)
 
-var table biasTbl = table.new(position.top_right, 2, 6, bgcolor=color.new(#0b0f19, 15), border_width=1, border_color=color.new(color.gray, 60))
+var table biasTbl = table.new(position.top_right, 2, 7, bgcolor=color.new(#0b0f19, 15), border_width=1, border_color=color.new(color.gray, 60))
 if barstate.islast and showVisuals
     color dCol  = dailyBias == "Bullish" ? color.green : (dailyBias == "Bearish" ? color.red : color.gray)
     color wCol  = weeklyBias == "Bullish" ? color.green : (weeklyBias == "Bearish" ? color.red : color.gray)
@@ -555,7 +836,7 @@ if barstate.islast and showVisuals
     string dLabel = (dailyBiasInput == "Auto" ? "Auto: " : "Manual: ") + dailyBias
     string wLabel = (weeklyBiasInput == "Auto" ? "Auto: " : "Manual: ") + weeklyBias
     string obCounts = "1H(" + str.tostring(array.size(ob1hBullTimes) + array.size(ob1hBearTimes)) + ") / 4H(" + str.tostring(array.size(ob4hBullTimes) + array.size(ob4hBearTimes)) + ")"
-    table.cell(biasTbl, 0, 0, "HTF Bias", text_color=color.white, text_size=size.small)
+    table.cell(biasTbl, 0, 0, "HTF Bias / State", text_color=color.white, text_size=size.small)
     table.cell(biasTbl, 1, 0, "Effective Status", text_color=color.white, text_size=size.small)
     table.cell(biasTbl, 0, 1, "Effective Daily Bias", text_color=color.silver, text_size=size.small)
     table.cell(biasTbl, 1, 1, dLabel, text_color=dCol, text_size=size.small)
@@ -565,5 +846,7 @@ if barstate.islast and showVisuals
     table.cell(biasTbl, 1, 3, bias4hStr, text_color=h4Col, text_size=size.small)
     table.cell(biasTbl, 0, 4, "1H Bias", text_color=color.silver, text_size=size.small)
     table.cell(biasTbl, 1, 4, bias1hStr, text_color=h1Col, text_size=size.small)
-    table.cell(biasTbl, 0, 5, "Active OBs", text_color=color.silver, text_size=size.small)
-    table.cell(biasTbl, 1, 5, obCounts, text_color=color.aqua, text_size=size.small)
+    table.cell(biasTbl, 0, 5, "Active Cycle", text_color=color.silver, text_size=size.small)
+    table.cell(biasTbl, 1, 5, activeCycleType, text_color=color.aqua, text_size=size.small)
+    table.cell(biasTbl, 0, 6, "Active OBs", text_color=color.silver, text_size=size.small)
+    table.cell(biasTbl, 1, 6, obCounts, text_color=color.aqua, text_size=size.small)
