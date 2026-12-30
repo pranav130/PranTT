@@ -24,6 +24,7 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -610,7 +611,18 @@ def send_telegram_photo(
     if not img_file.exists():
         return False, f"Image file not found: {img_file}"
 
-    safe_caption = caption if len(caption) <= 1024 else caption[:1021] + "..."
+    # Guard against cutting HTML tags in half when Telegram enforces the 1024-char caption limit
+    if len(caption) > 1024:
+        safe_caption = caption[:1021] + "..."
+        open_tags = re.findall(r"<(b|i|code|pre|u|s)>", safe_caption)
+        close_tags = re.findall(r"</(b|i|code|pre|u|s)>", safe_caption)
+        for tag in reversed(open_tags):
+            if tag in close_tags:
+                close_tags.remove(tag)
+            else:
+                safe_caption += f"</{tag}>"
+    else:
+        safe_caption = caption
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
     delivered = 0
     details: List[str] = []
@@ -640,14 +652,23 @@ def generate_setup_chart(
     entry: float,
     sl: float,
     tp: float,
-    all_time_wr: float,
-    last_90d_wr: float,
+    all_time_wr: float = 0.0,
+    last_90d_wr: float = 0.0,
     output_path: Optional[Path | str] = None,
+    df: Optional[pd.DataFrame] = None,
+    chart_tf: str = "15m",
+    ob_top: Optional[float] = None,
+    ob_bottom: Optional[float] = None,
+    ob_direction: Optional[str] = None,
+    title_override: Optional[str] = None,
 ) -> Optional[Path]:
     """
-    Fetch the latest 100 15m Gold candles (OANDA XAU_USD if configured, else yfinance GC=F),
-    render a dark-mode #0b0f19 candlestick chart with Entry/SL/TP lines via mplfinance,
-    and save to `temp_setup.png` (150 DPI). Returns Path on success, None on failure.
+    Render a lightweight dark-mode #0b0f19 candlestick chart PNG with Entry/SL/TP lines
+    (and optional active OB box) via mplfinance (`Agg` backend, safe for Render 512MB RAM).
+
+    If `df` is provided, reuses it directly with zero extra network calls; otherwise
+    fetches the latest 100 candles for `symbol` on `chart_tf`.
+    Returns Path on success, None on failure.
     """
     try:
         import matplotlib
@@ -655,23 +676,28 @@ def generate_setup_chart(
         import matplotlib.pyplot as plt
         import mplfinance as mpf
 
-        oanda_key = os.getenv("OANDA_API_KEY", "").strip()
-        df = pd.DataFrame()
-        if oanda_key:
-            try:
-                df = data_fetcher.fetch_oanda_candles("XAU_USD", "15m", count=100)
-            except Exception as exc:
-                logger.warning("OANDA 15m fetch failed for chart (%s); falling back to GC=F.", exc)
+        chart_df = df if (df is not None and not df.empty) else pd.DataFrame()
+        if chart_df.empty:
+            if data_fetcher.is_crypto_symbol(symbol):
+                chart_df = data_fetcher.fetch_binance_klines(symbol, chart_tf, limit=100)
+            else:
+                oanda_key = os.getenv("OANDA_API_KEY", "").strip()
+                lookup_sym = "XAU_USD" if symbol.upper().strip() in ("XAUUSD", "GOLD") else symbol.upper().strip()
+                mapping = data_fetcher.resolve_tradfi_symbol(lookup_sym)
+                if oanda_key:
+                    try:
+                        chart_df = data_fetcher.fetch_oanda_candles(mapping["oanda"], chart_tf, count=100)
+                    except Exception as exc:
+                        logger.warning("OANDA %s fetch failed for chart (%s); falling back.", chart_tf, exc)
 
-        if df is None or df.empty:
-            ticker = "GC=F" if "XAU" in symbol.upper() or "GOLD" in symbol.upper() else symbol
-            df = data_fetcher.fetch_yfinance_candles(ticker, "15m", limit=100)
+                if chart_df is None or chart_df.empty:
+                    chart_df = data_fetcher.fetch_yfinance_candles(mapping["yfinance"], chart_tf, limit=100)
 
-        if df is None or df.empty:
-            logger.warning("No candle data returned for chart (%s).", symbol)
+        if chart_df is None or chart_df.empty:
+            logger.warning("No candle data returned for chart (%s %s).", symbol, chart_tf)
             return None
 
-        plot_df = df.iloc[-100:].copy()
+        plot_df = chart_df.iloc[-100:].copy()
         if plot_df.index.tz is None:
             plot_df.index = plot_df.index.tz_localize("UTC")
         plot_df.index = plot_df.index.tz_convert(IST).tz_localize(None)
@@ -704,34 +730,74 @@ def generate_setup_chart(
         )
 
         out_file = Path(output_path) if output_path else (PROJECT_DIR / "temp_setup.png")
-        title = (
+        title = title_override or (
             f"{symbol} | {setup} [{tier}] | "
             f"All-Time WR: {all_time_wr:.1f}% | 90d WR: {last_90d_wr:.1f}%"
         )
-        hlines = dict(
-            hlines=[float(entry), float(sl), float(tp)],
-            colors=["#3b82f6", "#ef4444", "#22c55e"],
-            linestyle=["--", "-", "-"],
-            linewidths=[1.5, 1.5, 1.5],
-        )
 
-        fig, axes = mpf.plot(
-            plot_df,
+        line_vals: List[float] = []
+        line_colors: List[str] = []
+        line_styles: List[str] = []
+        line_widths: List[float] = []
+        legend_parts: List[str] = []
+        for label, val, color, ls in (
+            ("Entry", entry, "#3b82f6", "--"),
+            ("SL", sl, "#ef4444", "-"),
+            ("TP", tp, "#22c55e", "-"),
+        ):
+            if val is not None:
+                fval = float(val)
+                line_vals.append(fval)
+                line_colors.append(color)
+                line_styles.append(ls)
+                line_widths.append(1.5)
+                tag = "Blue --" if label == "Entry" else ("Red" if label == "SL" else "Green")
+                legend_parts.append(f"{label}: {fval} ({tag})")
+
+        plot_kwargs: Dict[str, Any] = dict(
             type="candle",
             style=style,
             title=title,
-            hlines=hlines,
             volume=False,
             figsize=(12, 6.5),
             returnfig=True,
             datetime_format="%d %b %H:%M",
             xrotation=20,
         )
+        if line_vals:
+            plot_kwargs["hlines"] = dict(
+                hlines=line_vals,
+                colors=line_colors,
+                linestyle=line_styles,
+                linewidths=line_widths,
+            )
+
+        fig, axes = mpf.plot(plot_df, **plot_kwargs)
         ax = axes[0]
-        ax.text(0.01, 0.96, f"Entry: {entry} (Blue --)   SL: {sl} (Red)   TP: {tp} (Green)",
-                transform=ax.transAxes, fontsize=9, color="#e2e8f0",
-                bbox=dict(facecolor="#111827", edgecolor="#334155", boxstyle="round,pad=0.3"))
-        fig.savefig(str(out_file), dpi=150, bbox_inches="tight", facecolor="#0b0f19")
+
+        # Highlight active Order Block zone when supplied
+        if ob_top is not None and ob_bottom is not None and float(ob_top) > float(ob_bottom):
+            ob_t, ob_b = float(ob_top), float(ob_bottom)
+            is_bull = str(ob_direction or "").upper() == "BULLISH"
+            ob_color = "#22c55e" if is_bull else "#ef4444"
+            ax.axhspan(ob_b, ob_t, color=ob_color, alpha=0.14, zorder=0)
+            ax.axhline(ob_t, color=ob_color, linestyle=":", linewidth=0.9, alpha=0.7)
+            ax.axhline(ob_b, color=ob_color, linestyle=":", linewidth=0.9, alpha=0.7)
+            legend_parts.append(f"OB: {ob_b}-{ob_t} ({str(ob_direction or '').upper() or 'ZONE'})")
+
+        if legend_parts:
+            ax.text(
+                0.01,
+                0.96,
+                "   ".join(legend_parts),
+                transform=ax.transAxes,
+                fontsize=9,
+                color="#e2e8f0",
+                bbox=dict(facecolor="#111827", edgecolor="#334155", boxstyle="round,pad=0.3"),
+            )
+
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(out_file), dpi=130, bbox_inches="tight", facecolor="#0b0f19")
         plt.close(fig)
         return out_file
     except Exception as exc:
@@ -1119,7 +1185,66 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
             message = format_alert_message(
                 mode, symbol, verdict, smc_json, candle_ts=candle_ts, news_warning=news_warning
             )
-            ok, detail = send_telegram_message(message)
+
+            # Render lightweight mplfinance chart (reusing fetched candles) and send via sendPhoto
+            tfs = market_data.get("timeframes", {})
+            preferred_tfs = ("15m", "1h") if mode == "INTRADAY" else ("1h", "4h", "15m")
+            chart_tf = preferred_tfs[0]
+            chart_df = pd.DataFrame()
+            for cand_tf in preferred_tfs:
+                cand_df = tfs.get(cand_tf)
+                if cand_df is not None and not cand_df.empty:
+                    chart_tf = cand_tf
+                    chart_df = cand_df
+                    break
+
+            ob_info = model_state.get("active_intermediate_ob") or {}
+            safe_sym = re.sub(r"[^A-Za-z0-9_-]", "_", symbol)
+            chart_out = PROJECT_DIR / f"temp_scan_{safe_sym}_{mode.lower()}.png"
+            chart_title = (
+                f"{symbol} ({chart_tf.upper()}) | {mode} {direction} | "
+                f"Conf: {verdict.get('confidence', 0)}% | R:R: {verdict.get('risk_reward', 'N/A')}"
+            )
+            chart_path = generate_setup_chart(
+                symbol=symbol,
+                setup=mode,
+                tier=direction,
+                entry=verdict.get("entry_price"),
+                sl=verdict.get("stop_loss"),
+                tp=verdict.get("target_price"),
+                output_path=chart_out,
+                df=chart_df if not chart_df.empty else None,
+                chart_tf=chart_tf,
+                ob_top=ob_info.get("top"),
+                ob_bottom=ob_info.get("bottom"),
+                ob_direction=ob_info.get("direction"),
+                title_override=chart_title,
+            )
+
+            ok = False
+            detail = ""
+            if chart_path is not None:
+                try:
+                    ok, detail = send_telegram_photo(
+                        chart_path,
+                        caption=message,
+                        parse_mode="HTML",
+                    )
+                    if not ok:
+                        logger.warning(
+                            "[%s] %s: sendPhoto failed (%s); falling back to sendMessage.",
+                            mode, symbol, detail,
+                        )
+                finally:
+                    try:
+                        chart_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            else:
+                logger.warning("[%s] %s: Chart image unavailable; falling back to sendMessage.", mode, symbol)
+
+            if not ok:
+                ok, detail = send_telegram_message(message)
             if ok:
                 stats["alerts_sent"] += 1
                 history[alert_key] = {
