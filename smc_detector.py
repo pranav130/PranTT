@@ -44,6 +44,11 @@ import shadow_logger
 ATR_PERIOD = 14
 DISPLACEMENT_ATR_MULT = 1.5
 DISPLACEMENT_BODY_RATIO = 0.65
+# Post-sweep / FVG-backed 1H/4H expansion leg thresholds (catches valid continuation
+# OBs higher up in a leg when prior volatility inflates ATR(14))
+EXPANSION_FVG_ATR_MULT = 0.85
+EXPANSION_FVG_BODY_RATIO = 0.60
+TWO_BAR_EXPANSION_ATR_MULT = 1.2
 EQ_TOLERANCE = 0.0005  # 0.05% tolerance for Equal Highs / Equal Lows
 HTF_OB_TIMEFRAMES = ("1w", "1d", "4h", "1h")
 LIQUIDITY_TIMEFRAMES = ("1w", "1d", "4h", "1h")
@@ -51,6 +56,7 @@ OB_FVG_LOOKAHEAD = 2      # FVG may complete on displacement bar or up to +2 bar
 OB_SEARCH_LOOKBACK = 4    # Look back up to 4 bars for the last opposite-colored candle
 LTF_TAP_LOOKBACK = 24     # Recent LTF candles scanned for an OB tap
 LTF_SWEEP_LOOKBACK = 5    # Recent HTF candles scanned for PDH/PDL or PWH/PWL sweeps
+MIN_TARGET_RR = 3.0
 
 
 # ------------------------------------------------------------------------------
@@ -390,29 +396,7 @@ def detect_displacement_and_fvg(
     idx = df.index
     decimals = _price_decimals(float(closes[-1]))
 
-    displacements: List[Dict[str, Any]] = []
-    for i in range(len(df)):
-        atr_val = atr_arr[i]
-        if math.isnan(atr_val) or atr_val <= 0:
-            continue
-        body = abs(closes[i] - opens[i])
-        candle_range = max(highs[i] - lows[i], 1e-12)
-        body_ratio = body / candle_range
-        if body > atr_mult * atr_val and body_ratio > body_ratio_thresh:
-            displacements.append({
-                "index": i,
-                "timestamp": _ts_str(idx[i]),
-                "direction": "BULLISH" if closes[i] > opens[i] else "BEARISH",
-                "open": _py_float(opens[i], decimals),
-                "high": _py_float(highs[i], decimals),
-                "low": _py_float(lows[i], decimals),
-                "close": _py_float(closes[i], decimals),
-                "body_size": _py_float(body, decimals),
-                "atr14": _py_float(atr_val, decimals),
-                "atr_multiple": _py_float(body / atr_val, 2),
-                "body_to_range_ratio": _py_float(body_ratio, 3),
-            })
-
+    # Compute FVGs first so expansion-leg displacements can be confirmed by a same-dir FVG
     fvgs: List[Dict[str, Any]] = []
     for i in range(2, len(df)):
         fvg_type: Optional[str] = None
@@ -472,6 +456,63 @@ def detect_displacement_and_fvg(
             "fill_pct": _py_float(fill_pct, 1),
             "mitigated_at": mitigated_at,
         })
+
+    fvg_mid_by_dir: Dict[str, set] = {"BULLISH": set(), "BEARISH": set()}
+    for f in fvgs:
+        fvg_mid_by_dir[f["direction"]].add(f["middle_index"])
+
+    def _has_nearby_fvg(bar_i: int, direction: str) -> bool:
+        mids = fvg_mid_by_dir[direction]
+        return any((bar_i + off) in mids for off in (-1, 0, 1, 2))
+
+    displacements: List[Dict[str, Any]] = []
+    for i in range(len(df)):
+        atr_val = atr_arr[i]
+        if math.isnan(atr_val) or atr_val <= 0:
+            continue
+        body = abs(closes[i] - opens[i])
+        candle_range = max(highs[i] - lows[i], 1e-12)
+        body_ratio = body / candle_range
+        direction = "BULLISH" if closes[i] > opens[i] else "BEARISH"
+
+        is_std_disp = body > atr_mult * atr_val and body_ratio > body_ratio_thresh
+        is_fvg_expansion = (
+            timeframe in HTF_OB_TIMEFRAMES
+            and body >= EXPANSION_FVG_ATR_MULT * atr_val
+            and body_ratio >= EXPANSION_FVG_BODY_RATIO
+            and _has_nearby_fvg(i, direction)
+        )
+        is_two_bar_exp = False
+        if not is_std_disp and not is_fvg_expansion and timeframe in HTF_OB_TIMEFRAMES and i >= 1:
+            same_dir_prev = (
+                (direction == "BULLISH" and closes[i - 1] > opens[i - 1])
+                or (direction == "BEARISH" and closes[i - 1] < opens[i - 1])
+            )
+            if same_dir_prev:
+                leg_body = abs(closes[i] - opens[i - 1])
+                if leg_body >= TWO_BAR_EXPANSION_ATR_MULT * atr_val and _has_nearby_fvg(i, direction):
+                    is_two_bar_exp = True
+
+        if is_std_disp or is_fvg_expansion or is_two_bar_exp:
+            disp_kind = (
+                "STANDARD"
+                if is_std_disp
+                else ("FVG_EXPANSION" if is_fvg_expansion else "TWO_BAR_EXPANSION")
+            )
+            displacements.append({
+                "index": i,
+                "timestamp": _ts_str(idx[i]),
+                "direction": direction,
+                "displacement_type": disp_kind,
+                "open": _py_float(opens[i], decimals),
+                "high": _py_float(highs[i], decimals),
+                "low": _py_float(lows[i], decimals),
+                "close": _py_float(closes[i], decimals),
+                "body_size": _py_float(body, decimals),
+                "atr14": _py_float(atr_val, decimals),
+                "atr_multiple": _py_float(body / atr_val, 2),
+                "body_to_range_ratio": _py_float(body_ratio, 3),
+            })
 
     active_fvgs = [f for f in fvgs if not f["mitigated"]]
     return {
@@ -622,6 +663,7 @@ def detect_order_blocks(
                 pass
 
         # Active check: NO candle after the displacement leg has CLOSED past the distal edge
+        # (wick taps inside or slightly past the edge do NOT invalidate an active OB).
         distal_edge = ob_bottom if direction == "BULLISH" else ob_top
         start_check = max(d_idx + 1, confirming_fvg["index"] + 1)
 
@@ -866,10 +908,10 @@ def detect_ltf_trigger(
                     base["mss_timestamp"] = _ts_str(idx[j])
                     break
 
-    # Trigger confirmed when OB tapped AND (LTF displacement; MSS elevates quality)
+    # Trigger confirmed when OB tapped AND (LTF displacement OR MSS in OB direction)
     base["confirmed"] = bool(base["ob_tapped"] and (base["ltf_displacement"] or base["ltf_mss"]))
-    # Strict prefilter for alert_worker (saves Gemini API quota): OB tap + LTF displacement
-    base["prefilter_ready"] = bool(base["ob_tapped"] and base["ltf_displacement"])
+    # Prefilter aligned with Step 3 ("Displacement / MSS") so confirmed MSS triggers are not dropped
+    base["prefilter_ready"] = base["confirmed"]
     return base
 
 
@@ -1045,6 +1087,111 @@ def _pick_target_liquidity(
     return targets[:6]
 
 
+def _estimate_rr(
+    direction: Optional[str],
+    current_price: float,
+    active_ob: Optional[Dict[str, Any]],
+    targets: List[Dict[str, Any]],
+    ltf_triggers: Optional[Dict[str, Dict[str, Any]]] = None,
+    extra_obs: Optional[List[Dict[str, Any]]] = None,
+    ltf_atr: Optional[float] = None,
+    symbol: str = "",
+    min_rr: float = MIN_TARGET_RR,
+) -> Dict[str, Any]:
+    """
+    Compute deterministic structural stop-loss + R:R against the nearest target
+    that clears `min_rr` (default 3.0).
+
+    Stop-loss anchors:
+    - BULLISH: lowest of active OB bottom (distal_edge), LTF `trigger_leg_extreme`
+      values below entry, and any active aligned 30m+ OB bottom passed via `extra_obs`
+      below entry — minus protective buffer `max(0.25 * ltf_atr, 2.0 for Gold)`.
+    - BEARISH: highest of active OB top (distal_edge), LTF `trigger_leg_extreme`
+      values above entry, and any active aligned 30m+ OB top passed via `extra_obs`
+      above entry — plus protective buffer `max(0.25 * ltf_atr, 2.0 for Gold)`.
+    """
+    empty = {
+        "entry": None,
+        "stop_loss": None,
+        "structural_anchor": None,
+        "sl_buffer": None,
+        "target": None,
+        "target_source": None,
+        "rr": None,
+        "rr_valid_3r": False,
+    }
+    if direction not in ("BULLISH", "BEARISH") or not active_ob or not targets or current_price <= 0:
+        return empty
+
+    is_bull = direction == "BULLISH"
+    sym_u = (symbol or "").upper()
+    is_gold = any(tok in sym_u for tok in ("XAU", "GC=F", "GOLD"))
+    atr_buf = (0.25 * float(ltf_atr)) if (ltf_atr is not None and float(ltf_atr) > 0) else 0.0
+    min_buf = 2.0 if is_gold else 0.0
+    sl_buffer = max(atr_buf, min_buf)
+
+    anchor_candidates: List[float] = [
+        float(active_ob["bottom"]) if is_bull else float(active_ob["top"])
+    ]
+    if ltf_triggers:
+        for trig in ltf_triggers.values():
+            if not isinstance(trig, dict):
+                continue
+            ext = trig.get("trigger_leg_extreme")
+            if ext is None:
+                continue
+            ext_f = float(ext)
+            if (is_bull and ext_f < current_price) or (not is_bull and ext_f > current_price):
+                anchor_candidates.append(ext_f)
+    if extra_obs:
+        for ob in extra_obs:
+            if not isinstance(ob, dict):
+                continue
+            if ob.get("status") != "ACTIVE" or ob.get("direction") != direction:
+                continue
+            edge = float(ob["bottom"]) if is_bull else float(ob["top"])
+            if (is_bull and edge < current_price) or (not is_bull and edge > current_price):
+                anchor_candidates.append(edge)
+
+    structural_anchor = min(anchor_candidates) if is_bull else max(anchor_candidates)
+    sl = (structural_anchor - sl_buffer) if is_bull else (structural_anchor + sl_buffer)
+    risk = (current_price - sl) if is_bull else (sl - current_price)
+    if risk <= 0:
+        return empty
+
+    decimals = _price_decimals(current_price)
+    best = None
+    best_rr = 0.0
+    for t in targets:
+        tp = float(t["price"])
+        reward = (tp - current_price) if is_bull else (current_price - tp)
+        rr = reward / risk
+        if rr >= min_rr:
+            return {
+                "entry": _py_float(current_price, decimals),
+                "stop_loss": _py_float(sl, decimals),
+                "structural_anchor": _py_float(structural_anchor, decimals),
+                "sl_buffer": _py_float(sl_buffer, decimals),
+                "target": _py_float(tp, decimals),
+                "target_source": t["source"],
+                "rr": _py_float(rr, 2),
+                "rr_valid_3r": True,
+            }
+        if rr > best_rr:
+            best_rr = rr
+            best = t
+    return {
+        "entry": _py_float(current_price, decimals),
+        "stop_loss": _py_float(sl, decimals),
+        "structural_anchor": _py_float(structural_anchor, decimals),
+        "sl_buffer": _py_float(sl_buffer, decimals),
+        "target": _py_float(best["price"], decimals) if best else None,
+        "target_source": best["source"] if best else None,
+        "rr": _py_float(best_rr, 2) if best else None,
+        "rr_valid_3r": False,
+    }
+
+
 # ------------------------------------------------------------------------------
 # 5. Unified Multi-Timeframe Analyzer
 # ------------------------------------------------------------------------------
@@ -1133,6 +1280,16 @@ def analyze_all_timeframes(
         intraday_ob["direction"] if intraday_ob else None
     )
     intraday_targets = _pick_target_liquidity(intraday_dir, current_price, "INTRADAY", liquidity, tf_obs_all)
+    intraday_rr_info = _estimate_rr(
+        intraday_dir,
+        current_price,
+        intraday_ob,
+        intraday_targets,
+        ltf_triggers={"10m": intraday_ltf_10m, "15m": intraday_ltf_15m},
+        extra_obs=tf_obs_all.get("30m", []),
+        ltf_atr=tf_summaries.get("15m", {}).get("atr14"),
+        symbol=resolved_symbol,
+    )
     intraday_prefilter = bool(
         intraday_bias in ("BULLISH", "BEARISH")
         and intraday_ob is not None
@@ -1154,6 +1311,16 @@ def analyze_all_timeframes(
         swing_ob["direction"] if swing_ob else None
     )
     swing_targets = _pick_target_liquidity(swing_dir, current_price, "SWING", liquidity, tf_obs_all)
+    swing_rr_info = _estimate_rr(
+        swing_dir,
+        current_price,
+        swing_ob,
+        swing_targets,
+        ltf_triggers={"1h": swing_ltf_1h},
+        extra_obs=tf_obs_all.get("30m", []),
+        ltf_atr=tf_summaries.get("1h", {}).get("atr14"),
+        symbol=resolved_symbol,
+    )
     swing_prefilter = bool(
         swing_bias in ("BULLISH", "BEARISH")
         and swing_ob is not None
@@ -1191,6 +1358,7 @@ def analyze_all_timeframes(
                     "15m": intraday_ltf_15m,
                 },
                 "target_liquidity": intraday_targets,
+                "estimated_rr": intraday_rr_info,
                 "prefilter_pass": intraday_prefilter,
             },
             "SWING": {
@@ -1208,6 +1376,7 @@ def analyze_all_timeframes(
                     "1h": swing_ltf_1h,
                 },
                 "target_liquidity": swing_targets,
+                "estimated_rr": swing_rr_info,
                 "prefilter_pass": swing_prefilter,
             },
         },

@@ -469,21 +469,24 @@ def fetch_multi_timeframe(
                 except Exception as exc:
                     oanda_failures += 1
                     logger.warning(
-                        "OANDA fetch failed for %s %s (%s), falling back to yfinance.",
+                        "OANDA fetch failed for %s %s (%s); keeping unified source check.",
                         resolved["oanda"], tf, exc,
                     )
-                    try:
-                        timeframes[tf] = fetch_yfinance_candles(
-                            resolved["yfinance"], tf, limit=tf_limits[tf]
-                        )
-                        if data_source == "oanda":
-                            data_source = "oanda+yfinance_fallback"
-                    except Exception as yf_exc:
-                        errors[tf] = f"oanda: {exc}; yfinance: {yf_exc}"
-                        timeframes[tf] = _empty_ohlcv_df()
-            if oanda_failures == len(BASE_TIMEFRAMES):
+                    errors[tf] = f"oanda: {exc}"
+                    timeframes[tf] = _empty_ohlcv_df()
+            # Avoid mixing spot OANDA (XAU_USD) and futures yfinance (GC=F) prices across TFs:
+            # if ANY timeframe fails on OANDA, re-fetch all timeframes from yfinance GC=F so
+            # PDH/PDL and 1H/15m POIs align to the exact same ticker to the decimal.
+            if oanda_failures > 0:
+                logger.warning(
+                    "Falling back ALL timeframes of %s to unified yfinance ticker %s to prevent spot/futures basis mismatch.",
+                    sym, resolved["yfinance"],
+                )
                 data_source = "yfinance"
-        else:
+                use_oanda = False
+                timeframes = {}
+
+        if not use_oanda:
             data_source = "yfinance"
             # Optimization: fetch 1h once and derive 4h cleanly via resampling
             yf_1h_cache: Optional[pd.DataFrame] = None
