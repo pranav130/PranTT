@@ -459,8 +459,8 @@ def review_webhook_setup(
         f"- Risk-to-Reward: {rr:.2f}:1\n"
         f"- Historical Performance: {win_rate_summary}\n"
         f"{warn_line}\n"
-        "In 2 crisp sentences (plain text, no markdown bullets), evaluate the setup quality, "
-        "tier conviction, and what invalidates the trade (and warn on volatility if NEWS WARNING is present)."
+        "In 1 short sentence strictly under 18 words (plain text, no markdown bullets), "
+        "summarize why this setup fires and its quality (mention volatility briefly if NEWS WARNING is present)."
     )
     try:
         client = _get_client()
@@ -470,15 +470,20 @@ def review_webhook_setup(
             config=types.GenerateContentConfig(
                 system_instruction=(
                     "You are a concise, disciplined XAUUSD ICT/SMC trading risk manager. "
-                    "Never invent price levels outside the provided alert parameters."
+                    "Never invent price levels outside the provided alert parameters. "
+                    "Always reply with a single short sentence under 18 words."
                 ),
                 temperature=0.2,
             ),
         )
-        return (response.text or "").strip()
+        raw = " ".join((response.text or "").split()).strip()
+        words = raw.split()
+        if len(words) > 17:
+            raw = " ".join(words[:17]).rstrip(".,;:") + "."
+        return raw
     except Exception as exc:
         logger.warning("Gemini review_webhook_setup skipped (%s): %s", type(exc).__name__, exc)
-        return f"Gemini note unavailable ({type(exc).__name__}). Follow strict SL/TP risk management."
+        return "AI note unavailable; follow strict SL/TP risk management."
 
 
 def generate_weekly_leak_review(

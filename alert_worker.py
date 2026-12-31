@@ -495,6 +495,15 @@ def _shorten_one_line(text: Any, max_len: int = 80) -> str:
     return clean[: max_len - 1].rstrip() + "…"
 
 
+def _limit_words(text: Any, max_words: int = 20) -> str:
+    """Collapse to one line and cap to at most `max_words` words."""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    words = clean.split()
+    if len(words) <= max_words:
+        return clean
+    return " ".join(words[:max_words]).rstrip(".,;:") + "."
+
+
 def format_alert_message(
     model: str,
     symbol: str,
@@ -513,10 +522,16 @@ def format_alert_message(
     rr_raw = verdict.get("risk_reward", "N/A")
     rr_str = f"{rr_raw:.2f}" if isinstance(rr_raw, (int, float)) else str(rr_raw)
 
-    # Invalidation (concise, inside Stop-Loss parentheses)
-    raw_inval = str(verdict.get("invalidation_rule") or "").strip()
-    inval_short = _shorten_one_line(raw_inval, max_len=45) if raw_inval else ""
-    sl_suffix = f" ({html.escape(inval_short)})" if inval_short else ""
+    # Invalidation (non-truncated, built directly from HTF OB timeframe, direction, and distal edge)
+    ob_tf = str(ob.get("timeframe") or ("1H" if model == "INTRADAY" else "4H")).upper()
+    inval_op = "<" if direction == "LONG" else ">"
+    distal_edge = ob.get("bottom") if direction == "LONG" else ob.get("top")
+    inval_price = distal_edge if distal_edge is not None else verdict.get("stop_loss")
+    sl_suffix = (
+        f" ({html.escape(f'{ob_tf} close {inval_op} {inval_price}')})"
+        if inval_price is not None
+        else ""
+    )
 
     # Target liquidity label
     targets = model_info.get("target_liquidity") or []
@@ -585,6 +600,18 @@ def format_alert_message(
             trigger_parts.append(f"{chosen_tf} pending")
     ltf_trigger_str = trigger_parts[0] if trigger_parts else "N/A"
 
+    # 1-line explainer (strictly under 18 words, never truncated with ...)
+    ob_tf = str(ob.get("timeframe", "")).upper() if ob else ""
+    why_parts = [f"{htf_bias.title()}{sweep_note or ' bias'}"]
+    if ob_tf:
+        why_parts.append(f"into {ob_tf} OB")
+    if chosen_trig:
+        if chosen_trig.get("ltf_mss"):
+            why_parts.append(f"with {chosen_tf} MSS confirmation")
+        elif chosen_trig.get("ltf_displacement"):
+            why_parts.append(f"with {chosen_tf} displacement")
+    why_line = _limit_words(" ".join(why_parts) + ".", max_words=17)
+
     # Conditional News Warning (only if high-impact event active within ±30m)
     active_warn = news_warning or verdict.get("news_warning") or {}
     news_block = ""
@@ -617,7 +644,8 @@ def format_alert_message(
         f"• <b>Target:</b> <code>{verdict.get('target_price')}</code> ({html.escape(target_label)})\n\n"
         f"<b>Setup Context</b>\n"
         f"• <b>Bias &amp; POI:</b> {html.escape(bias_poi)}\n"
-        f"• <b>LTF Trigger:</b> {html.escape(ltf_trigger_str)}\n\n"
+        f"• <b>LTF Trigger:</b> {html.escape(ltf_trigger_str)}\n"
+        f"💡 <b>Why:</b> {html.escape(why_line)}\n\n"
         f"{news_block}"
         f"{footer}"
     )
@@ -949,24 +977,13 @@ def format_webhook_alert_message(
     cycle_type: Optional[str] = None,
     sl_anchor: Optional[str] = None,
 ) -> str:
-    """Build the HTML Telegram alert message & chart caption with 3-state execution details."""
+    """Build the clean, scannable HTML Telegram alert message for TradingView webhooks."""
     direction = side.upper().strip()
     state_key = (setup_state or "").strip().upper()
     is_pyramid = state_key == "STATE_C_PYRAMID" or (setup_type or "").strip().upper() == "CONTINUATION_PYRAMID"
-    icon = "➕" if is_pyramid else ("🟢" if direction == "LONG" else "🔴")
-    header_tag = (
-        f"CONTINUATION / LOT-ADD — {html.escape(direction)}"
-        if is_pyramid
-        else f"TRADINGVIEW WEBHOOK — {html.escape(direction)}"
-    )
-    alert_time = format_ist()
-    session_line = f"Session: <code>{html.escape(session)}</code>\n" if session else ""
-    news_line = (
-        f"⚠️ <b>NEWS WARNING (±{news_warning.get('window_minutes', 30)}m):</b> "
-        f"{html.escape(str(news_warning.get('summary', 'High-impact event nearby.')))}\n"
-        if news_warning and news_warning.get("active")
-        else ""
-    )
+    icon = "🟢" if direction == "LONG" else "🔴"
+    header_prefix = "CONTINUATION / LOT-ADD — " if is_pyramid else ""
+    model_label = setup or tier or "WEBHOOK"
 
     state_label = SETUP_STATE_LABELS.get(state_key, state_key or "State A: Direct")
     htf_ach_txt = "YES" if htf_achievement is True else ("NO" if htf_achievement is False else "N/A")
@@ -975,33 +992,64 @@ def format_webhook_alert_message(
     anchor_label = SL_ANCHOR_LABELS.get(anchor_key, anchor_key)
     cycle_label = (cycle_type or "NONE").strip() or "NONE"
 
-    state_block = (
-        f"State: <code>{html.escape(state_label)}</code>\n"
-        f"HTF Achievement: <code>{htf_ach_txt}</code> | LTF Achievement: <code>{ltf_ach_txt}</code>\n"
-        f"Cycle Context: <code>{html.escape(cycle_label)}</code> | SL Anchor: <code>{html.escape(anchor_label)}</code>\n"
+    # Setup Context — concise single-line summaries
+    bias_poi = _shorten_one_line(f"{setup} [{tier}]" if tier else setup, max_len=45)
+    ltf_trigger = (
+        "1H MSS confirmed"
+        if state_key == "STATE_B_NO_ACH_MSS"
+        else ("Pyramid add-on" if is_pyramid else "Direct OB tap")
     )
-    entry_kind = "Entry (Lot-Add / Scale-In)" if is_pyramid else "Entry"
-    note_block = f"\n\n<i>{html.escape(ai_note[:380])}</i>" if ai_note else ""
-    tap_prompt = (
-        f"\n\n<b>Tap 1 — Log Your Outcome for Signal #{signal_id}:</b>"
-        if signal_id is not None
-        else ""
-    )
+
+    # 1-line explainer (strictly under 18 words, never truncated with ...)
+    if ai_note and str(ai_note).strip():
+        why_line = _limit_words(ai_note, max_words=17)
+    else:
+        cycle_desc = cycle_label.replace("_", " ").lower() if cycle_label != "NONE" else "setup"
+        htf_desc = "proven" if htf_achievement is True else "active"
+        ltf_desc = "1H MSS" if state_key == "STATE_B_NO_ACH_MSS" else ("LTF achievement" if ltf_achievement is True else "LTF trigger")
+        if is_pyramid:
+            raw_why = f"State C pyramid add-on in {cycle_desc} from {htf_desc} {anchor_label} with {ltf_desc}."
+        elif state_key == "STATE_B_NO_ACH_MSS":
+            raw_why = f"State B {cycle_desc} from {htf_desc} {anchor_label} after 1H MSS confirmation."
+        else:
+            raw_why = f"State A direct {cycle_desc} from {htf_desc} {anchor_label} after {ltf_desc}."
+        why_line = _limit_words(raw_why, max_words=17)
+
+    # Conditional News Warning (only if high-impact event active within ±30m)
+    news_block = ""
+    if news_warning and news_warning.get("active"):
+        events = [
+            ev for ev in (news_warning.get("events") or [])
+            if isinstance(ev, dict) and abs(float(ev.get("minutes_delta", 0) or 0)) <= 30
+        ]
+        if events:
+            closest = min(events, key=lambda e: abs(float(e.get("minutes_delta", 0) or 0)))
+            headline = _shorten_one_line(closest.get("title") or news_warning.get("summary") or "High-impact event", 70)
+        else:
+            headline = _shorten_one_line(news_warning.get("summary") or "High-impact event nearby", 70)
+        news_block = f"⚠️ <b>NEWS WARNING:</b> {html.escape(headline)}\n\n"
+
+    alert_hhmm = format_ist_hhmm()
+    footer = f"🕒 {alert_hhmm} IST"
+
+    # Stop-Loss invalidation (non-truncated, matches scanner format)
+    inval_op = "<" if direction == "LONG" else ">"
+    anchor_tf = re.split(r"[\s_]+", anchor_label)[0] if anchor_label else ("15m" if anchor_key == "15M_OB" else "1H")
+    inval_note = f"{anchor_tf} close {inval_op} {sl}"
+
     return (
-        f"{icon} <b>{header_tag}</b>\n"
-        f"{news_line}"
-        f"Alert Time: <code>{html.escape(alert_time)}</code>\n"
-        f"{session_line}"
-        f"{state_block}"
-        f"Symbol: <code>{html.escape(symbol)}</code> | Tier: <code>{html.escape(tier)}</code>\n"
-        f"Setup: <code>{html.escape(setup)}</code>\n"
-        f"{entry_kind}: <code>{entry}</code>\n"
-        f"Stop-Loss ({html.escape(anchor_label)}): <code>{sl}</code>\n"
-        f"Take-Profit: <code>{tp}</code>\n"
-        f"R:R: <code>{rr:.2f}:1</code>\n"
-        f"Win Rate: <code>{html.escape(win_rate_summary)}</code>"
-        f"{note_block}"
-        f"{tap_prompt}"
+        f"{icon} <b>{header_prefix}{html.escape(direction)} | {html.escape(symbol)} ({html.escape(model_label)})</b>\n"
+        f"<b>State:</b> {html.escape(state_label)} | <b>R:R:</b> {rr:.2f}\n\n"
+        f"<b>Execution Levels</b>\n"
+        f"• <b>Entry:</b> <code>{entry}</code>\n"
+        f"• <b>Stop-Loss:</b> <code>{sl}</code> (Anchor: {html.escape(anchor_label)} | {html.escape(inval_note)})\n"
+        f"• <b>Target:</b> <code>{tp}</code> ({html.escape(cycle_label)})\n\n"
+        f"<b>Setup Context</b>\n"
+        f"• <b>Bias &amp; POI:</b> {html.escape(bias_poi)} (HTF Ach: {htf_ach_txt})\n"
+        f"• <b>LTF Trigger:</b> {html.escape(ltf_trigger)} (LTF Ach: {ltf_ach_txt})\n"
+        f"💡 <b>Why:</b> {html.escape(why_line)}\n\n"
+        f"{news_block}"
+        f"{footer}"
     )
 
 
