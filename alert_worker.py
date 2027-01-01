@@ -242,7 +242,8 @@ def _send_single_telegram_message(
     timeouts: Tuple[int, ...],
     backoff_seconds: Tuple[float, ...],
     reply_markup: Optional[Dict[str, Any]] = None,
-) -> Tuple[bool, str]:
+    reply_to_message_id: Optional[int] = None,
+) -> Tuple[bool, str, Optional[int]]:
     payload: Dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
@@ -251,14 +252,24 @@ def _send_single_telegram_message(
     }
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
+    if reply_to_message_id is not None:
+        payload["reply_parameters"] = {
+            "message_id": int(reply_to_message_id),
+            "allow_sending_without_reply": True,
+        }
     last_error = "Unknown error"
     for attempt in range(1, max_retries + 1):
         timeout = timeouts[min(attempt - 1, len(timeouts) - 1)]
         try:
             resp = requests.post(url, json=payload, timeout=(timeout, timeout))
             if resp.status_code == 200:
+                msg_id: Optional[int] = None
+                try:
+                    msg_id = int(resp.json().get("result", {}).get("message_id"))
+                except Exception:
+                    msg_id = None
                 logger.info("Telegram sendMessage [%s] -> HTTP 200 OK (attempt %d/%d)", chat_id, attempt, max_retries)
-                return True, f"{chat_id}: OK (HTTP 200, attempt {attempt}/{max_retries})"
+                return True, f"{chat_id}: OK (HTTP 200, attempt {attempt}/{max_retries})", msg_id
 
             desc = _telegram_error_description(resp)
             if resp.status_code == 429 or resp.status_code >= 500:
@@ -274,11 +285,11 @@ def _send_single_telegram_message(
                     time.sleep(wait)
                     continue
                 logger.error("Telegram sendMessage [%s] -> FAILED %s", chat_id, last_error)
-                return False, f"{chat_id}: {last_error}"
+                return False, f"{chat_id}: {last_error}", None
 
             err = f"HTTP {resp.status_code}: {desc}"
             logger.error("Telegram sendMessage [%s] -> FAILED %s", chat_id, err)
-            return False, f"{chat_id}: {err}"
+            return False, f"{chat_id}: {err}", None
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
@@ -290,10 +301,10 @@ def _send_single_telegram_message(
         except requests.exceptions.RequestException as exc:
             err = f"RequestException: {exc}"
             logger.error("Telegram sendMessage [%s] -> FAILED %s", chat_id, err)
-            return False, f"{chat_id}: {err}"
+            return False, f"{chat_id}: {err}", None
 
     logger.error("Telegram sendMessage [%s] -> FAILED after %d attempts: %s", chat_id, max_retries, last_error)
-    return False, f"{chat_id}: Failed after {max_retries} attempts ({last_error})"
+    return False, f"{chat_id}: Failed after {max_retries} attempts ({last_error})", None
 
 
 def send_telegram_message(
@@ -304,12 +315,37 @@ def send_telegram_message(
     backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
     reply_markup: Optional[Dict[str, Any]] = None,
     target_chat_ids: Optional[List[str]] = None,
+    reply_to_message_id: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """
     Send a Telegram message to one or more comma-separated Chat IDs in TELEGRAM_CHAT_ID
     (or an explicit `target_chat_ids` override).
     Each recipient is sent independently so one failed/blocked chat never stops the others.
     """
+    ok, detail, _ = send_telegram_message_with_id(
+        text=text,
+        parse_mode=parse_mode,
+        max_retries=max_retries,
+        timeouts=timeouts,
+        backoff_seconds=backoff_seconds,
+        reply_markup=reply_markup,
+        target_chat_ids=target_chat_ids,
+        reply_to_message_id=reply_to_message_id,
+    )
+    return ok, detail
+
+
+def send_telegram_message_with_id(
+    text: str,
+    parse_mode: str = "HTML",
+    max_retries: int = 3,
+    timeouts: Tuple[int, ...] = (12, 20, 30),
+    backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+    reply_markup: Optional[Dict[str, Any]] = None,
+    target_chat_ids: Optional[List[str]] = None,
+    reply_to_message_id: Optional[int] = None,
+) -> Tuple[bool, str, Optional[int]]:
+    """Same as `send_telegram_message`, also returning the first delivered `message_id`."""
     token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
     chat_ids = (
         [str(cid).strip() for cid in target_chat_ids if str(cid).strip()]
@@ -318,15 +354,16 @@ def send_telegram_message(
     )
 
     if not token or token == "your_telegram_bot_token_here":
-        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
+        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env.", None
     if not chat_ids:
-        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
+        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env.", None
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     delivered = 0
+    first_msg_id: Optional[int] = None
     details: List[str] = []
     for cid in chat_ids:
-        ok, detail = _send_single_telegram_message(
+        ok, detail, msg_id = _send_single_telegram_message(
             url,
             cid,
             text,
@@ -335,12 +372,15 @@ def send_telegram_message(
             timeouts,
             backoff_seconds,
             reply_markup=reply_markup,
+            reply_to_message_id=reply_to_message_id,
         )
         if ok:
             delivered += 1
+            if first_msg_id is None and msg_id is not None:
+                first_msg_id = msg_id
         details.append(detail)
 
-    return (delivered > 0), f"Delivered {delivered}/{len(chat_ids)} | " + "; ".join(details)
+    return (delivered > 0), f"Delivered {delivered}/{len(chat_ids)} | " + "; ".join(details), first_msg_id
 
 
 # ------------------------------------------------------------------------------
@@ -976,6 +1016,17 @@ def format_webhook_alert_message(
     ltf_achievement: Optional[bool] = None,
     cycle_type: Optional[str] = None,
     sl_anchor: Optional[str] = None,
+    origin_tf: Optional[str] = None,
+    origin_type: Optional[str] = None,
+    origin_achieved: Optional[bool] = None,
+    tp1_price: Optional[float] = None,
+    tp2_price: Optional[float] = None,
+    final_tp_price: Optional[float] = None,
+    tp1_rr: Optional[float] = None,
+    tp2_rr: Optional[float] = None,
+    final_tp_rr: Optional[float] = None,
+    cycle_path: Optional[str] = None,
+    counter_trend_capped: bool = False,
 ) -> str:
     """Build the clean, scannable HTML Telegram alert message for TradingView webhooks."""
     direction = side.upper().strip()
@@ -991,6 +1042,35 @@ def format_webhook_alert_message(
     anchor_key = (sl_anchor or "15M_OB").strip().upper()
     anchor_label = SL_ANCHOR_LABELS.get(anchor_key, anchor_key)
     cycle_label = (cycle_type or "NONE").strip() or "NONE"
+
+    # Origin strength & achievement context
+    o_tf = (origin_tf or "1H").strip().upper()
+    o_type = (origin_type or "OB").strip().upper()
+    dir_word = "Bullish" if direction == "LONG" else "Bearish"
+    o_ach_bool = bool(origin_achieved) if origin_achieved is not None else bool(htf_achievement)
+    o_ach_str = "YES — Broke Structure" if o_ach_bool else "NO — Unachieved (LTF MSS)"
+    cap_tag = " [HTF Counter-Trend Cap]" if counter_trend_capped else ""
+    cycle_path_str = (cycle_path or "").strip() or f"{o_tf} {o_type} -> {cycle_label}"
+    origin_line = f"{o_tf} {dir_word} {o_type} (Achieved: {o_ach_str}){cap_tag} | Cycle: {cycle_path_str}"
+
+    # Multi-TP Execution Lines (with exact R:R >= 3.0R & close percentages)
+    tp_lines: List[str] = []
+    if tp1_price is not None:
+        eff_tp1_rr = float(tp1_rr) if tp1_rr is not None else float(rr)
+        is_single = tp2_price is None and final_tp_price is None
+        if is_single:
+            tp_lines.append(f"• <b>TP1:</b> <code>{tp1_price}</code> ({eff_tp1_rr:.2f}R | Close 100%)")
+        else:
+            tp_lines.append(f"• <b>TP1:</b> <code>{tp1_price}</code> ({eff_tp1_rr:.2f}R | Close 55% + Move SL to BE)")
+            if tp2_price is not None:
+                eff_tp2_rr = float(tp2_rr) if tp2_rr is not None else 0.0
+                tp_lines.append(f"• <b>TP2:</b> <code>{tp2_price}</code> ({eff_tp2_rr:.2f}R | Close 30%)")
+            if final_tp_price is not None:
+                eff_ftp_rr = float(final_tp_rr) if final_tp_rr is not None else 0.0
+                runner_pct = 15 if tp2_price is not None else 45
+                tp_lines.append(f"• <b>Final TP:</b> <code>{final_tp_price}</code> ({eff_ftp_rr:.2f}R | {runner_pct}% Runner)")
+    else:
+        tp_lines.append(f"• <b>Target:</b> <code>{tp}</code> ({rr:.2f}R | {html.escape(cycle_label)})")
 
     # Setup Context — concise single-line summaries
     bias_poi = _shorten_one_line(f"{setup} [{tier}]" if tier else setup, max_len=45)
@@ -1043,8 +1123,9 @@ def format_webhook_alert_message(
         f"<b>Execution Levels</b>\n"
         f"• <b>Entry:</b> <code>{entry}</code>\n"
         f"• <b>Stop-Loss:</b> <code>{sl}</code> (Anchor: {html.escape(anchor_label)} | {html.escape(inval_note)})\n"
-        f"• <b>Target:</b> <code>{tp}</code> ({html.escape(cycle_label)})\n\n"
+        + "\n".join(tp_lines) + "\n\n"
         f"<b>Setup Context</b>\n"
+        f"• <b>Origin:</b> {html.escape(origin_line)}\n"
         f"• <b>Bias &amp; POI:</b> {html.escape(bias_poi)} (HTF Ach: {htf_ach_txt})\n"
         f"• <b>LTF Trigger:</b> {html.escape(ltf_trigger)} (LTF Ach: {ltf_ach_txt})\n"
         f"💡 <b>Why:</b> {html.escape(why_line)}\n\n"
@@ -1077,13 +1158,21 @@ def send_webhook_alert(
     ltf_achievement: Optional[bool] = None,
     cycle_type: Optional[str] = None,
     sl_anchor: Optional[str] = None,
-) -> Tuple[bool, str]:
+    origin_tf: Optional[str] = None,
+    origin_type: Optional[str] = None,
+    origin_achieved: Optional[bool] = None,
+    tp1_price: Optional[float] = None,
+    tp2_price: Optional[float] = None,
+    final_tp_price: Optional[float] = None,
+    tp1_rr: Optional[float] = None,
+    tp2_rr: Optional[float] = None,
+    final_tp_rr: Optional[float] = None,
+    cycle_path: Optional[str] = None,
+    counter_trend_capped: bool = False,
+) -> Tuple[bool, str, Optional[int]]:
     """
     Send a formatted Telegram alert for a TradingView webhook trade setup.
-    Automatically renders & sends a dark-mode candlestick chart PNG via `sendPhoto`
-    when (all_time_wr >= 60.0 or last_90d_wr >= 60.0) OR
-    (tier == "A+" and max(all_time_wr, last_90d_wr) >= 80.0).
-    Falls back cleanly to `sendMessage` if chart generation fails.
+    Returns `(ok, detail, telegram_message_id)`.
     """
     msg = format_webhook_alert_message(
         symbol=symbol,
@@ -1105,6 +1194,17 @@ def send_webhook_alert(
         ltf_achievement=ltf_achievement,
         cycle_type=cycle_type,
         sl_anchor=sl_anchor,
+        origin_tf=origin_tf,
+        origin_type=origin_type,
+        origin_achieved=origin_achieved,
+        tp1_price=tp1_price,
+        tp2_price=tp2_price,
+        final_tp_price=final_tp_price,
+        tp1_rr=tp1_rr,
+        tp2_rr=tp2_rr,
+        final_tp_rr=final_tp_rr,
+        cycle_path=cycle_path,
+        counter_trend_capped=counter_trend_capped,
     )
 
     state_key = (setup_state or "").strip().upper()
@@ -1145,7 +1245,7 @@ def send_webhook_alert(
                     target_chat_ids=target_chat_ids,
                 )
                 if ok:
-                    return True, detail
+                    return True, detail, None
                 logger.warning("sendPhoto failed (%s); falling back to sendMessage.", detail)
             finally:
                 try:
@@ -1153,11 +1253,105 @@ def send_webhook_alert(
                 except Exception:
                     pass
 
-    return send_telegram_message(
+    return send_telegram_message_with_id(
         msg,
         parse_mode="HTML",
         reply_markup=markup,
         target_chat_ids=target_chat_ids,
+    )
+
+
+def format_lifecycle_alert_message(
+    event_type: str,
+    symbol: str,
+    side: str,
+    price: float,
+    entry_price: float,
+    tp1_rr: Optional[float] = None,
+    tp2_rr: Optional[float] = None,
+    final_tp_rr: Optional[float] = None,
+    final_tp_price: Optional[float] = None,
+    win_rate_pct: Optional[float] = None,
+) -> str:
+    """Format exact Telegram lifecycle alert templates for TP1, TP2, Final TP, SL, and BE."""
+    ev = event_type.strip().upper()
+    sym = symbol.strip().upper()
+    direction = side.strip().upper()
+    wr_str = f"{win_rate_pct:.1f}%" if win_rate_pct is not None else "N/A"
+    p_str = f"{float(price):.2f}"
+    e_str = f"{float(entry_price):.2f}"
+
+    if ev == "TP1_HIT":
+        rr_s = f"{float(tp1_rr or 0.0):.2f}"
+        return (
+            f"🎯 TP1 HIT (+{rr_s}R) | {sym} {direction} | Price: {p_str} | "
+            f"Action: Close 55% &amp; Move SL to Breakeven ({e_str}) | "
+            f"Updated Win-Rate: {wr_str}"
+        )
+    if ev == "TP2_HIT":
+        rr_s = f"{float(tp2_rr or 0.0):.2f}"
+        ftp_s = f"{float(final_tp_price):.2f}" if final_tp_price is not None else "N/A"
+        return (
+            f"🚀 TP2 HIT (+{rr_s}R) | {sym} {direction} | Price: {p_str} | "
+            f"Action: Close 30%, Runner active to Final TP ({ftp_s})"
+        )
+    if ev == "FINAL_TP_HIT":
+        rr_s = f"{float(final_tp_rr or 0.0):.2f}"
+        return (
+            f"🏆 FINAL TP HIT (+{rr_s}R) | {sym} {direction} | "
+            f"Full HTF Cycle Completed at {p_str}!"
+        )
+    if ev == "SL_HIT":
+        return (
+            f"🛑 STOP-LOSS HIT (-1.0R) | {sym} {direction} | Stopped at {p_str} | "
+            f"Updated Win-Rate: {wr_str}"
+        )
+    if ev == "BE_HIT":
+        rr_s = f"{float(tp1_rr or 0.0):.2f}"
+        return (
+            f"🛡️ BREAKEVEN STOP HIT | {sym} {direction} | "
+            f"Runner closed at entry ({e_str}) — TP1 (+{rr_s}R) Locked In!"
+        )
+    return f"ℹ️ {ev} | {sym} {direction} | Price: {p_str}"
+
+
+def send_lifecycle_alert(
+    event_type: str,
+    symbol: str,
+    side: str,
+    price: float,
+    entry_price: float,
+    tp1_rr: Optional[float] = None,
+    tp2_rr: Optional[float] = None,
+    final_tp_rr: Optional[float] = None,
+    final_tp_price: Optional[float] = None,
+    win_rate_pct: Optional[float] = None,
+    reply_to_message_id: Optional[int] = None,
+    trade_id: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Send a reply-linked (or standalone) Telegram lifecycle alert."""
+    msg = format_lifecycle_alert_message(
+        event_type=event_type,
+        symbol=symbol,
+        side=side,
+        price=price,
+        entry_price=entry_price,
+        tp1_rr=tp1_rr,
+        tp2_rr=tp2_rr,
+        final_tp_rr=final_tp_rr,
+        final_tp_price=final_tp_price,
+        win_rate_pct=win_rate_pct,
+    )
+    markup = (
+        build_outcome_keyboard(int(trade_id))
+        if (trade_id is not None and event_type.strip().upper() in ("FINAL_TP_HIT", "SL_HIT", "BE_HIT"))
+        else None
+    )
+    return send_telegram_message(
+        msg,
+        parse_mode="HTML",
+        reply_markup=markup,
+        reply_to_message_id=reply_to_message_id,
     )
 
 
@@ -1376,19 +1570,29 @@ def run_scan_once(symbols: Optional[List[str]] = None) -> Dict[str, Any]:
         try:
             market_data = data_fetcher.fetch_multi_timeframe(symbol)
             # Silent background evaluation of shadow 1H continuation OBs on latest candle
+            # + live multi-stage TP1/TP2/Final TP/SL/BE lifecycle monitoring
             try:
                 tfs = market_data.get("timeframes", {})
-                ref_df = tfs.get("1h")
+                ref_df = tfs.get("15m") if (tfs.get("15m") is not None and not tfs.get("15m").empty) else tfs.get("1h")
                 if ref_df is not None and not ref_df.empty:
                     latest_bar = ref_df.iloc[-1]
+                    bar_hi = float(latest_bar["high"])
+                    bar_lo = float(latest_bar["low"])
                     shadow_logger.evaluate_shadow_obs(
                         symbol,
-                        float(latest_bar["high"]),
-                        float(latest_bar["low"]),
+                        bar_hi,
+                        bar_lo,
                         candle_time=ref_df.index[-1],
                     )
+                    import webhook_tracker as _wt
+                    _wt.evaluate_active_trades_lifecycle(
+                        symbol=symbol,
+                        candle_high=bar_hi,
+                        candle_low=bar_lo,
+                        notify=True,
+                    )
             except Exception as shadow_exc:
-                logger.debug("Shadow OB eval skipped for %s: %s", symbol, shadow_exc)
+                logger.debug("Shadow/lifecycle eval skipped for %s: %s", symbol, shadow_exc)
             smc_json = smc_detector.analyze_all_timeframes(symbol, market_data=market_data)
             stats["symbols_scanned"] += 1
         except Exception as exc:

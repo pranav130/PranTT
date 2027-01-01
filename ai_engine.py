@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -29,6 +29,319 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 IST = ZoneInfo("Asia/Kolkata")
+MIN_RR_FLOOR = 3.0
+TF_RANK = {"1H": 1, "4H": 2, "1D": 3, "1W": 4}
+
+
+def _round_price(val: float) -> float:
+    return round(float(val), 6) if abs(float(val)) < 10 else round(float(val), 2)
+
+
+def _norm_tf(tf: Optional[str]) -> str:
+    raw = (tf or "1H").strip().upper()
+    mapping = {"60": "1H", "240": "4H", "D": "1D", "W": "1W", "1H": "1H", "4H": "4H", "1D": "1D", "1W": "1W"}
+    return mapping.get(raw, "1H")
+
+
+def _norm_bias(bias: Optional[str]) -> str:
+    b = (bias or "").strip().upper()
+    if b in ("BULL", "BULLISH", "LONG", "1"):
+        return "BULLISH"
+    if b in ("BEAR", "BEARISH", "SHORT", "-1"):
+        return "BEARISH"
+    return "NEUTRAL"
+
+
+def select_achievement_targets(
+    side: str,
+    entry: float,
+    sl: float,
+    origin_tf: Optional[str] = "1H",
+    origin_type: Optional[str] = "OB",
+    origin_achieved: bool = False,
+    opposing_liquidity: Optional[List[Dict[str, Any]]] = None,
+    opposing_pois: Optional[List[Dict[str, Any]]] = None,
+    daily_bias: Optional[str] = None,
+    weekly_bias: Optional[str] = None,
+    fallback_tp: Optional[float] = None,
+    min_rr: float = MIN_RR_FLOOR,
+) -> Dict[str, Any]:
+    """
+    Deterministic Achievement-Weighted Target Selection with a strict >= 3.0 R:R floor.
+
+    - Hard floor (`min_rr >= 3.0`): Every emitted target (TP1, TP2, Final TP) MUST achieve >= 3.0R.
+      If no valid structural target sits at or beyond 3.0R, returns `suppressed=True`.
+    - Case A (`origin_achieved == True`):
+        1W Origin -> Final TP at opposing 1W BSL/SSL or 1W OB open.
+        1D Origin -> Final TP at opposing 1D BSL/SSL or 1D OB open.
+        4H/1H Origin -> Final TP at opposing 4H/1D BSL/SSL or 4H/1D OB open.
+        TP1 (Close 55% + Move SL to BE): first structural obstacle (4H/1D liq or opposing FVG open) >= 3.0R.
+        TP2 (Close 30%): next intermediate milestone (FVG 50% CE or Daily swing liquidity) beyond TP1.
+        Final TP (15% Runner): terminal HTF target.
+    - Case B (`origin_achieved == False`):
+        Single TP1 (Close 100%) at the nearest opposing structural liquidity or FVG open >= 3.0R.
+    - HTF Counter-Trend Cap:
+        If both 1W and 1D biases oppose trade direction, cap Final TP at the nearest opposing
+        1W/1D FVG 50% CE or Weekly/Daily Liquidity even when `origin_achieved == True`.
+    """
+    eff_min_rr = max(MIN_RR_FLOOR, float(min_rr or MIN_RR_FLOOR))
+    direction = (side or "").strip().upper()
+    entry_f = float(entry)
+    sl_f = float(sl)
+    risk = abs(entry_f - sl_f)
+    o_tf = _norm_tf(origin_tf)
+    o_type = (origin_type or "OB").strip().upper()
+    if o_type not in ("SWEEP", "OB"):
+        o_type = "OB"
+    o_ach = bool(origin_achieved)
+
+    if direction not in ("LONG", "SHORT") or risk <= 0:
+        return {
+            "suppressed": True,
+            "reason": "Invalid side or zero risk distance.",
+            "origin_tf": o_tf,
+            "origin_type": o_type,
+            "origin_achieved": o_ach,
+            "counter_trend_capped": False,
+            "targets": [],
+            "tp1_price": None, "tp1_rr": None, "tp1_label": None, "tp1_close_pct": None,
+            "tp2_price": None, "tp2_rr": None, "tp2_label": None, "tp2_close_pct": None,
+            "final_tp_price": None, "final_tp_rr": None, "final_tp_label": None, "final_tp_close_pct": None,
+            "cycle_path": "",
+        }
+
+    def _dist_and_rr(price: float) -> Optional[Tuple[float, float]]:
+        dist = (price - entry_f) if direction == "LONG" else (entry_f - price)
+        if dist <= 0:
+            return None
+        return dist, round(dist / risk, 2)
+
+    candidates: List[Dict[str, Any]] = []
+
+    def _add_cand(price_raw: Any, tf_raw: Any, kind: str, label: str, sub: str = "") -> None:
+        if price_raw is None:
+            return
+        try:
+            p = float(price_raw)
+        except (TypeError, ValueError):
+            return
+        res = _dist_and_rr(p)
+        if res is None:
+            return
+        dist, rr_val = res
+        tf = _norm_tf(str(tf_raw))
+        candidates.append({
+            "price": _round_price(p),
+            "dist": dist,
+            "rr": rr_val,
+            "tf": tf,
+            "tf_rank": TF_RANK.get(tf, 1),
+            "kind": kind,   # "LIQ" | "FVG_OPEN" | "FVG_CE" | "OB_OPEN" | "FALLBACK"
+            "sub": sub,
+            "label": label,
+        })
+
+    for item in (opposing_liquidity or []):
+        if not isinstance(item, dict):
+            continue
+        tf = _norm_tf(item.get("tf") or item.get("timeframe"))
+        liq_type = str(item.get("type") or ("BSL" if direction == "LONG" else "SSL")).upper()
+        lbl = str(item.get("label") or f"{tf} {liq_type}")
+        _add_cand(item.get("price"), tf, "LIQ", lbl, sub=liq_type)
+
+    for item in (opposing_pois or []):
+        if not isinstance(item, dict):
+            continue
+        tf = _norm_tf(item.get("tf") or item.get("timeframe"))
+        p_type = str(item.get("type") or "OB").upper()
+        base_lbl = str(item.get("label") or f"{tf} {p_type}")
+        if p_type == "FVG":
+            open_p = item.get("open", item.get("price"))
+            ce_p = item.get("ce")
+            if open_p is not None:
+                _add_cand(open_p, tf, "FVG_OPEN", f"{base_lbl} Open")
+            if ce_p is not None:
+                _add_cand(ce_p, tf, "FVG_CE", f"{base_lbl} 50% CE")
+        else:
+            open_p = item.get("open", item.get("price"))
+            if open_p is not None:
+                _add_cand(open_p, tf, "OB_OPEN", f"{base_lbl} Open")
+
+    # De-duplicate nearly identical prices, keeping the higher-timeframe label
+    candidates.sort(key=lambda c: (c["dist"], -c["tf_rank"]))
+    deduped: List[Dict[str, Any]] = []
+    tol = risk * 0.05
+    for c in candidates:
+        if deduped and abs(c["price"] - deduped[-1]["price"]) <= tol:
+            if c["tf_rank"] > deduped[-1]["tf_rank"]:
+                deduped[-1] = c
+            continue
+        deduped.append(c)
+
+    # Hard floor: keep only structural targets >= min_rr (3.0R)
+    eligible = [c for c in deduped if c["rr"] >= eff_min_rr]
+
+    # Only fall back to caller's explicit structural TP if it was provided & >= 3.0R and no lists were supplied
+    if not eligible and fallback_tp is not None and not (opposing_liquidity or opposing_pois):
+        res = _dist_and_rr(float(fallback_tp))
+        if res is not None and res[1] >= eff_min_rr:
+            eligible.append({
+                "price": _round_price(float(fallback_tp)),
+                "dist": res[0],
+                "rr": res[1],
+                "tf": o_tf,
+                "tf_rank": TF_RANK.get(o_tf, 1),
+                "kind": "LIQ",
+                "sub": "BSL" if direction == "LONG" else "SSL",
+                "label": f"{o_tf} Target Liquidity",
+            })
+
+    if not eligible:
+        return {
+            "suppressed": True,
+            "reason": f"No valid structural target achieves >= {eff_min_rr:.1f}R floor.",
+            "origin_tf": o_tf,
+            "origin_type": o_type,
+            "origin_achieved": o_ach,
+            "counter_trend_capped": False,
+            "targets": [],
+            "tp1_price": None, "tp1_rr": None, "tp1_label": None, "tp1_close_pct": None,
+            "tp2_price": None, "tp2_rr": None, "tp2_label": None, "tp2_close_pct": None,
+            "final_tp_price": None, "final_tp_rr": None, "final_tp_label": None, "final_tp_close_pct": None,
+            "cycle_path": "",
+        }
+
+    # HTF Counter-Trend Cap: both 1W and 1D biases oppose trade direction
+    d_bias = _norm_bias(daily_bias)
+    w_bias = _norm_bias(weekly_bias)
+    opposing_bias = "BEARISH" if direction == "LONG" else "BULLISH"
+    counter_trend_capped = (d_bias == opposing_bias and w_bias == opposing_bias)
+
+    origin_tag = f"{o_tf} {o_type}"
+
+    # ------------------------------------------------------------------
+    # Case B: Unachieved Origin -> Single TP1 at nearest >= 3.0R liq/FVG
+    # ------------------------------------------------------------------
+    if not o_ach:
+        case_b_pool = [c for c in eligible if c["kind"] in ("LIQ", "FVG_OPEN")]
+        tp1 = case_b_pool[0] if case_b_pool else eligible[0]
+        cycle_path = f"{origin_tag} -> {tp1['label']}"
+        return {
+            "suppressed": False,
+            "reason": "Case B (Unachieved Origin): single TP1 capped at nearest >= 3.0R structural level.",
+            "origin_tf": o_tf,
+            "origin_type": o_type,
+            "origin_achieved": False,
+            "counter_trend_capped": counter_trend_capped,
+            "targets": [{"stage": "TP1", "close_pct": 100, **tp1}],
+            "tp1_price": tp1["price"], "tp1_rr": tp1["rr"], "tp1_label": tp1["label"], "tp1_close_pct": 100,
+            "tp2_price": None, "tp2_rr": None, "tp2_label": None, "tp2_close_pct": None,
+            "final_tp_price": None, "final_tp_rr": None, "final_tp_label": None, "final_tp_close_pct": None,
+            "cycle_path": cycle_path,
+        }
+
+    # ------------------------------------------------------------------
+    # Case A: Strong / Achieved Origin -> Full multi-TP path
+    # ------------------------------------------------------------------
+    # Determine terminal Final TP
+    if counter_trend_capped:
+        cap_pool = [
+            c for c in eligible
+            if c["tf"] in ("1W", "1D") and c["kind"] in ("FVG_CE", "LIQ")
+        ]
+        final_tp = cap_pool[0] if cap_pool else eligible[0]
+    else:
+        if o_tf == "1W":
+            term_pool = [c for c in eligible if c["tf"] == "1W" and c["kind"] in ("LIQ", "OB_OPEN")]
+        elif o_tf == "1D":
+            term_pool = [c for c in eligible if c["tf"] == "1D" and c["kind"] in ("LIQ", "OB_OPEN")]
+        else:  # 4H / 1H
+            term_pool = [c for c in eligible if c["tf"] in ("4H", "1D") and c["kind"] in ("LIQ", "OB_OPEN")]
+        final_tp = term_pool[-1] if term_pool else eligible[-1]
+
+    # TP1: first structural obstacle (4H/1D liq or opposing FVG open) >= 3.0R along path
+    path_cands = [c for c in eligible if c["dist"] <= final_tp["dist"]]
+    tp1_pool = [
+        c for c in path_cands
+        if (c["kind"] == "FVG_OPEN" or (c["kind"] == "LIQ" and c["tf"] in ("4H", "1D")))
+    ]
+    tp1 = tp1_pool[0] if tp1_pool else path_cands[0]
+
+    # If TP1 equals Final TP, return single-TP setup at 100%
+    if abs(tp1["price"] - final_tp["price"]) <= tol:
+        cycle_path = f"{origin_tag} -> {tp1['label']}"
+        return {
+            "suppressed": False,
+            "reason": "Case A (Achieved Origin): nearest obstacle coincides with terminal target.",
+            "origin_tf": o_tf,
+            "origin_type": o_type,
+            "origin_achieved": True,
+            "counter_trend_capped": counter_trend_capped,
+            "targets": [{"stage": "TP1", "close_pct": 100, **tp1}],
+            "tp1_price": tp1["price"], "tp1_rr": tp1["rr"], "tp1_label": tp1["label"], "tp1_close_pct": 100,
+            "tp2_price": None, "tp2_rr": None, "tp2_label": None, "tp2_close_pct": None,
+            "final_tp_price": None, "final_tp_rr": None, "final_tp_label": None, "final_tp_close_pct": None,
+            "cycle_path": cycle_path,
+        }
+
+    # TP2: next intermediate milestone (FVG 50% CE or Daily swing liquidity) strictly between TP1 and Final TP
+    mid_cands = [
+        c for c in path_cands
+        if c["dist"] > tp1["dist"] + tol and c["dist"] < final_tp["dist"] - tol
+    ]
+    tp2_pool = [
+        c for c in mid_cands
+        if c["kind"] == "FVG_CE" or (c["kind"] == "LIQ" and c["tf"] == "1D")
+    ]
+    tp2 = tp2_pool[0] if tp2_pool else (mid_cands[0] if mid_cands else None)
+
+    if tp2 is not None:
+        cycle_path = f"{origin_tag} -> {tp1['label']} -> {tp2['label']} -> {final_tp['label']}"
+        targets_out = [
+            {"stage": "TP1", "close_pct": 55, **tp1},
+            {"stage": "TP2", "close_pct": 30, **tp2},
+            {"stage": "FINAL_TP", "close_pct": 15, **final_tp},
+        ]
+        return {
+            "suppressed": False,
+            "reason": (
+                "Case A (Achieved Origin, HTF Counter-Trend Cap applied)."
+                if counter_trend_capped
+                else "Case A (Achieved Origin): full 3-stage institutional cycle mapped."
+            ),
+            "origin_tf": o_tf,
+            "origin_type": o_type,
+            "origin_achieved": True,
+            "counter_trend_capped": counter_trend_capped,
+            "targets": targets_out,
+            "tp1_price": tp1["price"], "tp1_rr": tp1["rr"], "tp1_label": tp1["label"], "tp1_close_pct": 55,
+            "tp2_price": tp2["price"], "tp2_rr": tp2["rr"], "tp2_label": tp2["label"], "tp2_close_pct": 30,
+            "final_tp_price": final_tp["price"], "final_tp_rr": final_tp["rr"], "final_tp_label": final_tp["label"], "final_tp_close_pct": 15,
+            "cycle_path": cycle_path,
+        }
+
+    # No distinct intermediate TP2 between TP1 and Final TP -> 2-stage (TP1 55% + Final TP 45%)
+    cycle_path = f"{origin_tag} -> {tp1['label']} -> {final_tp['label']}"
+    return {
+        "suppressed": False,
+        "reason": (
+            "Case A (Achieved Origin, HTF Counter-Trend Cap applied): 2-stage cycle."
+            if counter_trend_capped
+            else "Case A (Achieved Origin): 2-stage cycle (no distinct intermediate TP2)."
+        ),
+        "origin_tf": o_tf,
+        "origin_type": o_type,
+        "origin_achieved": True,
+        "counter_trend_capped": counter_trend_capped,
+        "targets": [
+            {"stage": "TP1", "close_pct": 55, **tp1},
+            {"stage": "FINAL_TP", "close_pct": 45, **final_tp},
+        ],
+        "tp1_price": tp1["price"], "tp1_rr": tp1["rr"], "tp1_label": tp1["label"], "tp1_close_pct": 55,
+        "tp2_price": None, "tp2_rr": None, "tp2_label": None, "tp2_close_pct": None,
+        "final_tp_price": final_tp["price"], "final_tp_rr": final_tp["rr"], "final_tp_label": final_tp["label"], "final_tp_close_pct": 45,
+        "cycle_path": cycle_path,
+    }
 
 
 def _to_ist_str(value: Any) -> Any:
@@ -94,6 +407,7 @@ You support two exact, non-negotiable strategy models:
 
 **STRICT GATEKEEPER RULE (NON-NEGOTIABLE):**
 - If ANY of Steps 1, 2, or 3 are unmet, neutral, or conflicting, you MUST return `"verdict": "WAIT"`.
+- **HARD R:R FLOOR (>= 3.0R):** Every target (`TP1`, `TP2`, `Final TP`) MUST achieve at least `3.0` R:R. If no valid structural target sits at or beyond `3.0R`, return `"verdict": "WAIT"`.
 - When returning `"WAIT"`, set `entry_price`, `stop_loss`, `target_price`, and `risk_reward` to `0.0`, and explicitly state which step(s) are pending.
 - Never force a trade. Precision and capital preservation override trade frequency.
 - Only return `"LONG"` or `"SHORT"` when Steps 1, 2, and 3 ALL align in the exact same direction AND a sensible opposing target exists for Step 4.

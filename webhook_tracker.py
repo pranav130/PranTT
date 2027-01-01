@@ -173,11 +173,52 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("ltf_achievement", "ALTER TABLE trades ADD COLUMN ltf_achievement INTEGER"),
             ("cycle_type", "ALTER TABLE trades ADD COLUMN cycle_type TEXT"),
             ("sl_anchor", "ALTER TABLE trades ADD COLUMN sl_anchor TEXT"),
+            ("origin_tf", "ALTER TABLE trades ADD COLUMN origin_tf TEXT"),
+            ("origin_type", "ALTER TABLE trades ADD COLUMN origin_type TEXT"),
+            ("origin_achieved", "ALTER TABLE trades ADD COLUMN origin_achieved INTEGER"),
+            ("tp1_price", "ALTER TABLE trades ADD COLUMN tp1_price REAL"),
+            ("tp2_price", "ALTER TABLE trades ADD COLUMN tp2_price REAL"),
+            ("final_tp_price", "ALTER TABLE trades ADD COLUMN final_tp_price REAL"),
+            ("tp1_rr", "ALTER TABLE trades ADD COLUMN tp1_rr REAL"),
+            ("tp2_rr", "ALTER TABLE trades ADD COLUMN tp2_rr REAL"),
+            ("final_tp_rr", "ALTER TABLE trades ADD COLUMN final_tp_rr REAL"),
+            ("cycle_path", "ALTER TABLE trades ADD COLUMN cycle_path TEXT"),
+            ("counter_trend_capped", "ALTER TABLE trades ADD COLUMN counter_trend_capped INTEGER"),
+            ("tp1_hit", "ALTER TABLE trades ADD COLUMN tp1_hit INTEGER DEFAULT 0"),
+            ("tp1_hit_at", "ALTER TABLE trades ADD COLUMN tp1_hit_at TEXT"),
+            ("tp2_hit", "ALTER TABLE trades ADD COLUMN tp2_hit INTEGER DEFAULT 0"),
+            ("tp2_hit_at", "ALTER TABLE trades ADD COLUMN tp2_hit_at TEXT"),
+            ("final_tp_hit", "ALTER TABLE trades ADD COLUMN final_tp_hit INTEGER DEFAULT 0"),
+            ("final_tp_hit_at", "ALTER TABLE trades ADD COLUMN final_tp_hit_at TEXT"),
+            ("sl_hit", "ALTER TABLE trades ADD COLUMN sl_hit INTEGER DEFAULT 0"),
+            ("sl_hit_at", "ALTER TABLE trades ADD COLUMN sl_hit_at TEXT"),
+            ("active_sl", "ALTER TABLE trades ADD COLUMN active_sl REAL"),
+            ("trade_status", "ALTER TABLE trades ADD COLUMN trade_status TEXT"),
+            ("telegram_message_id", "ALTER TABLE trades ADD COLUMN telegram_message_id INTEGER"),
         )
         for col_name, ddl in migrations:
             if col_name not in existing_cols:
                 conn.execute(ddl)
                 logger.info("Migrated trades table: added column '%s'", col_name)
+
+        # Safe backfill for historical rows without touching existing status/timestamps
+        conn.execute("UPDATE trades SET active_sl = sl WHERE active_sl IS NULL AND sl IS NOT NULL")
+        conn.execute(
+            """
+            UPDATE trades
+            SET trade_status = CASE UPPER(COALESCE(status, 'OPEN'))
+                WHEN 'WIN' THEN 'CLOSED_WIN'
+                WHEN 'LOSS' THEN 'CLOSED_SL'
+                WHEN 'BE' THEN 'CLOSED_BE'
+                ELSE 'ACTIVE'
+            END
+            WHERE trade_status IS NULL OR TRIM(trade_status) = ''
+            """
+        )
+        conn.execute("UPDATE trades SET tp1_hit = 0 WHERE tp1_hit IS NULL")
+        conn.execute("UPDATE trades SET tp2_hit = 0 WHERE tp2_hit IS NULL")
+        conn.execute("UPDATE trades SET final_tp_hit = 0 WHERE final_tp_hit IS NULL")
+        conn.execute("UPDATE trades SET sl_hit = 0 WHERE sl_hit IS NULL")
 
         # Multi-tenant user profiles table
         conn.execute(
@@ -242,6 +283,19 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("ltf_achievement", "ALTER TABLE user_trades ADD COLUMN ltf_achievement INTEGER"),
             ("cycle_type", "ALTER TABLE user_trades ADD COLUMN cycle_type TEXT"),
             ("sl_anchor", "ALTER TABLE user_trades ADD COLUMN sl_anchor TEXT"),
+            ("origin_tf", "ALTER TABLE user_trades ADD COLUMN origin_tf TEXT"),
+            ("origin_achieved", "ALTER TABLE user_trades ADD COLUMN origin_achieved INTEGER"),
+            ("tp1_price", "ALTER TABLE user_trades ADD COLUMN tp1_price REAL"),
+            ("tp2_price", "ALTER TABLE user_trades ADD COLUMN tp2_price REAL"),
+            ("final_tp_price", "ALTER TABLE user_trades ADD COLUMN final_tp_price REAL"),
+            ("tp1_rr", "ALTER TABLE user_trades ADD COLUMN tp1_rr REAL"),
+            ("tp2_rr", "ALTER TABLE user_trades ADD COLUMN tp2_rr REAL"),
+            ("final_tp_rr", "ALTER TABLE user_trades ADD COLUMN final_tp_rr REAL"),
+            ("tp1_hit", "ALTER TABLE user_trades ADD COLUMN tp1_hit INTEGER DEFAULT 0"),
+            ("tp2_hit", "ALTER TABLE user_trades ADD COLUMN tp2_hit INTEGER DEFAULT 0"),
+            ("final_tp_hit", "ALTER TABLE user_trades ADD COLUMN final_tp_hit INTEGER DEFAULT 0"),
+            ("sl_hit", "ALTER TABLE user_trades ADD COLUMN sl_hit INTEGER DEFAULT 0"),
+            ("trade_status", "ALTER TABLE user_trades ADD COLUMN trade_status TEXT"),
         )
         for col_name, ddl in ut_migrations:
             if col_name not in ut_cols:
@@ -1144,6 +1198,19 @@ class WebhookPayload(BaseModel):
     cycle_type: Optional[str] = None
     sl_anchor: Optional[str] = None
     mss_1h_confirmed: Optional[bool] = None
+    origin_tf: Optional[str] = None
+    origin_type: Optional[str] = None
+    origin_achieved: Optional[bool] = None
+    daily_bias: Optional[str] = None
+    weekly_bias: Optional[str] = None
+    opposing_liquidity: Optional[List[Dict[str, Any]]] = None
+    opposing_pois: Optional[List[Dict[str, Any]]] = None
+    tp1_price: Optional[float] = None
+    tp2_price: Optional[float] = None
+    final_tp_price: Optional[float] = None
+    tp1_rr: Optional[float] = None
+    tp2_rr: Optional[float] = None
+    final_tp_rr: Optional[float] = None
     high: Optional[float] = None
     low: Optional[float] = None
     close: Optional[float] = None
@@ -1427,6 +1494,296 @@ def run_scan(key: Optional[str] = None) -> Dict[str, Any]:
     return {"status": "scan_started"}
 
 
+def _overall_win_rate_pct(conn: sqlite3.Connection) -> float:
+    row = conn.execute(
+        """
+        SELECT
+            SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) AS losses
+        FROM trades
+        WHERE status IN ('WIN', 'LOSS')
+        """
+    ).fetchone()
+    wins = int(row["wins"] or 0)
+    losses = int(row["losses"] or 0)
+    total = wins + losses
+    return round((wins / total) * 100.0, 1) if total > 0 else 0.0
+
+
+def evaluate_active_trades_lifecycle(
+    symbol: str,
+    candle_high: float,
+    candle_low: float,
+    db_path: Path = DB_PATH,
+    notify: bool = True,
+    now_iso: Optional[str] = None,
+    alert_sender: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate every ACTIVE, TP1_HIT, and TP2_HIT trade for `symbol` against incoming
+    candle high/low prices with conservative SL-first priority and single-fire dedup:
+
+    1. Stop-Loss Check First:
+       - LONG: candle_low <= active_sl | SHORT: candle_high >= active_sl
+       - Before TP1: sl_hit=1, trade_status='CLOSED_SL', status='LOSS', fire SL_HIT alert.
+       - After TP1:  trade_status='CLOSED_BE', status='WIN' (TP1 banked), fire BE_HIT alert.
+    2. Target Milestone Checks (TP1 -> TP2 -> Final TP):
+       - TP1 Hit: tp1_hit=1, active_sl=entry, status='WIN' (counted immediately in stats).
+                  Single-TP -> 'CLOSED_WIN'; Multi-TP -> 'TP1_HIT'. Fire TP1_HIT alert.
+       - TP2 Hit: tp2_hit=1, trade_status='TP2_HIT'. Fire TP2_HIT alert.
+       - Final TP Hit: final_tp_hit=1, trade_status='CLOSED_WIN'. Fire FINAL_TP_HIT alert.
+    """
+    sym = symbol.strip().upper()
+    hi = float(candle_high)
+    lo = float(candle_low)
+    ts_now = now_iso or utc_iso_now()
+    events: List[Dict[str, Any]] = []
+    sender = alert_sender or alert_worker.send_lifecycle_alert
+
+    with get_db(db_path) as conn:
+        active_rows = conn.execute(
+            """
+            SELECT * FROM trades
+            WHERE symbol = ?
+              AND COALESCE(trade_status, CASE WHEN status = 'OPEN' THEN 'ACTIVE' ELSE '' END)
+                  IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT')
+            ORDER BY id ASC
+            """,
+            (sym,),
+        ).fetchall()
+
+        for row in active_rows:
+            tid = int(row["id"])
+            side = str(row["side"]).upper()
+            entry = float(row["entry"])
+            sl_orig = float(row["sl"])
+            active_sl = float(row["active_sl"]) if row["active_sl"] is not None else sl_orig
+            tp1_p = float(row["tp1_price"]) if row["tp1_price"] is not None else (float(row["tp"]) if row["tp"] is not None else None)
+            tp2_p = float(row["tp2_price"]) if row["tp2_price"] is not None else None
+            ftp_p = float(row["final_tp_price"]) if row["final_tp_price"] is not None else None
+            rr_base = float(row["rr"] or 0.0)
+            tp1_rr = float(row["tp1_rr"]) if row["tp1_rr"] is not None else rr_base
+            tp2_rr = float(row["tp2_rr"]) if row["tp2_rr"] is not None else None
+            ftp_rr = float(row["final_tp_rr"]) if row["final_tp_rr"] is not None else None
+
+            tp1_hit = bool(row["tp1_hit"])
+            tp2_hit = bool(row["tp2_hit"])
+            ftp_hit = bool(row["final_tp_hit"])
+            sl_hit = bool(row["sl_hit"])
+            t_status = str(row["trade_status"] or "ACTIVE").upper()
+            reply_msg_id = row["telegram_message_id"]
+
+            if side not in ("LONG", "SHORT"):
+                continue
+
+            # 1) Stop-Loss Check First (Conservative Priority)
+            sl_triggered = (lo <= active_sl) if side == "LONG" else (hi >= active_sl)
+            if sl_triggered and t_status not in ("CLOSED_SL", "CLOSED_BE", "CLOSED_WIN"):
+                if not tp1_hit and not sl_hit:
+                    conn.execute(
+                        """
+                        UPDATE trades
+                        SET sl_hit = 1, sl_hit_at = ?, trade_status = 'CLOSED_SL', status = 'LOSS'
+                        WHERE id = ?
+                        """,
+                        (ts_now, tid),
+                    )
+                    conn.execute(
+                        "UPDATE user_trades SET sl_hit = 1, trade_status = 'CLOSED_SL' WHERE signal_id = ?",
+                        (tid,),
+                    )
+                    wr_pct = _overall_win_rate_pct(conn)
+                    setup_wr = get_setup_win_rates(conn, row["setup"])
+                    events.append({
+                        "event_type": "SL_HIT",
+                        "trade_id": tid,
+                        "symbol": sym,
+                        "setup": row["setup"],
+                        "side": side,
+                        "price": active_sl,
+                        "entry_price": entry,
+                        "sl": sl_orig,
+                        "tp1_rr": tp1_rr,
+                        "win_rate_pct": wr_pct,
+                        "setup_win_rates": setup_wr,
+                        "trade_status": "CLOSED_SL",
+                        "reply_to_message_id": reply_msg_id,
+                    })
+                    continue
+
+                if tp1_hit and t_status != "CLOSED_BE":
+                    conn.execute(
+                        """
+                        UPDATE trades
+                        SET trade_status = 'CLOSED_BE', status = 'WIN', sl_hit_at = ?
+                        WHERE id = ?
+                        """,
+                        (ts_now, tid),
+                    )
+                    conn.execute(
+                        "UPDATE user_trades SET trade_status = 'CLOSED_BE' WHERE signal_id = ?",
+                        (tid,),
+                    )
+                    wr_pct = _overall_win_rate_pct(conn)
+                    setup_wr = get_setup_win_rates(conn, row["setup"])
+                    events.append({
+                        "event_type": "BE_HIT",
+                        "trade_id": tid,
+                        "symbol": sym,
+                        "setup": row["setup"],
+                        "side": side,
+                        "price": entry,
+                        "entry_price": entry,
+                        "sl": sl_orig,
+                        "tp1_rr": tp1_rr,
+                        "win_rate_pct": wr_pct,
+                        "setup_win_rates": setup_wr,
+                        "trade_status": "CLOSED_BE",
+                        "reply_to_message_id": reply_msg_id,
+                    })
+                    continue
+
+            # 2) Target Milestone Checks (TP1 -> TP2 -> Final TP)
+            def _reached(target_price: Optional[float]) -> bool:
+                if target_price is None:
+                    return False
+                return (hi >= target_price) if side == "LONG" else (lo <= target_price)
+
+            if not tp1_hit and _reached(tp1_p):
+                is_single_tp = (tp2_p is None and ftp_p is None)
+                next_status = "CLOSED_WIN" if is_single_tp else "TP1_HIT"
+                conn.execute(
+                    """
+                    UPDATE trades
+                    SET tp1_hit = 1, tp1_hit_at = ?, active_sl = ?, status = 'WIN', trade_status = ?
+                    WHERE id = ?
+                    """,
+                    (ts_now, entry, next_status, tid),
+                )
+                conn.execute(
+                    "UPDATE user_trades SET tp1_hit = 1, trade_status = ? WHERE signal_id = ?",
+                    (next_status, tid),
+                )
+                tp1_hit = True
+                active_sl = entry
+                t_status = next_status
+                wr_pct = _overall_win_rate_pct(conn)
+                setup_wr = get_setup_win_rates(conn, row["setup"])
+                events.append({
+                    "event_type": "TP1_HIT",
+                    "trade_id": tid,
+                    "symbol": sym,
+                    "setup": row["setup"],
+                    "side": side,
+                    "price": tp1_p,
+                    "entry_price": entry,
+                    "sl": sl_orig,
+                    "tp1_rr": tp1_rr,
+                    "tp2_rr": tp2_rr,
+                    "final_tp_rr": ftp_rr,
+                    "final_tp_price": ftp_p,
+                    "win_rate_pct": wr_pct,
+                    "setup_win_rates": setup_wr,
+                    "trade_status": next_status,
+                    "reply_to_message_id": reply_msg_id,
+                })
+
+            if tp1_hit and tp2_p is not None and not tp2_hit and _reached(tp2_p):
+                conn.execute(
+                    """
+                    UPDATE trades
+                    SET tp2_hit = 1, tp2_hit_at = ?, trade_status = 'TP2_HIT'
+                    WHERE id = ?
+                    """,
+                    (ts_now, tid),
+                )
+                conn.execute(
+                    "UPDATE user_trades SET tp2_hit = 1, trade_status = 'TP2_HIT' WHERE signal_id = ?",
+                    (tid,),
+                )
+                tp2_hit = True
+                t_status = "TP2_HIT"
+                events.append({
+                    "event_type": "TP2_HIT",
+                    "trade_id": tid,
+                    "symbol": sym,
+                    "setup": row["setup"],
+                    "side": side,
+                    "price": tp2_p,
+                    "entry_price": entry,
+                    "sl": sl_orig,
+                    "tp1_rr": tp1_rr,
+                    "tp2_rr": tp2_rr,
+                    "final_tp_rr": ftp_rr,
+                    "final_tp_price": ftp_p,
+                    "win_rate_pct": _overall_win_rate_pct(conn),
+                    "trade_status": "TP2_HIT",
+                    "reply_to_message_id": reply_msg_id,
+                })
+
+            if tp1_hit and ftp_p is not None and not ftp_hit and _reached(ftp_p):
+                conn.execute(
+                    """
+                    UPDATE trades
+                    SET final_tp_hit = 1, final_tp_hit_at = ?, trade_status = 'CLOSED_WIN', status = 'WIN'
+                    WHERE id = ?
+                    """,
+                    (ts_now, tid),
+                )
+                conn.execute(
+                    "UPDATE user_trades SET final_tp_hit = 1, trade_status = 'CLOSED_WIN' WHERE signal_id = ?",
+                    (tid,),
+                )
+                ftp_hit = True
+                t_status = "CLOSED_WIN"
+                events.append({
+                    "event_type": "FINAL_TP_HIT",
+                    "trade_id": tid,
+                    "symbol": sym,
+                    "setup": row["setup"],
+                    "side": side,
+                    "price": ftp_p,
+                    "entry_price": entry,
+                    "sl": sl_orig,
+                    "tp1_rr": tp1_rr,
+                    "tp2_rr": tp2_rr,
+                    "final_tp_rr": ftp_rr,
+                    "final_tp_price": ftp_p,
+                    "win_rate_pct": _overall_win_rate_pct(conn),
+                    "trade_status": "CLOSED_WIN",
+                    "reply_to_message_id": reply_msg_id,
+                })
+
+    if notify:
+        for ev in events:
+            try:
+                sender(
+                    event_type=ev["event_type"],
+                    symbol=ev["symbol"],
+                    side=ev["side"],
+                    price=ev["price"],
+                    entry_price=ev["entry_price"],
+                    tp1_rr=ev.get("tp1_rr"),
+                    tp2_rr=ev.get("tp2_rr"),
+                    final_tp_rr=ev.get("final_tp_rr"),
+                    final_tp_price=ev.get("final_tp_price"),
+                    win_rate_pct=ev.get("win_rate_pct"),
+                    reply_to_message_id=ev.get("reply_to_message_id"),
+                    trade_id=ev["trade_id"],
+                )
+            except Exception as exc:
+                logger.warning("Lifecycle alert dispatch failed for trade #%s (%s): %s", ev["trade_id"], ev["event_type"], exc)
+
+    return {
+        "symbol": sym,
+        "high": hi,
+        "low": lo,
+        "checked_open_trades": len(active_rows),
+        "events_count": len(events),
+        "events": events,
+    }
+
+
 @app.post("/tv-webhook")
 def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
     init_db()
@@ -1472,8 +1829,57 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         mss_1h_confirmed = state_info["mss_1h_confirmed"]
         computed_rr = state_info["computed_rr"]
 
-        # For STATE_B_NO_ACH_MSS, always use the R:R computed from the enforced 1H_OB SL anchor
-        rr = computed_rr if (setup_state == "STATE_B_NO_ACH_MSS" or payload.rr is None) else round(float(payload.rr), 2)
+        # Origin TF / Type / Achievement metadata
+        origin_tf = (payload.origin_tf or ("1D" if setup.startswith("Daily_") else ("1W" if setup.startswith("Weekly_") else "1H"))).strip().upper()
+        origin_type = (payload.origin_type or ("SWEEP" if cycle_type in ("DH_DL_SWEEP", "LIQ_TO_LIQ") else "OB")).strip().upper()
+        origin_achieved = bool(payload.origin_achieved) if payload.origin_achieved is not None else bool(htf_achievement)
+
+        # Deterministic Achievement-Weighted Target Selection (Hard >= 3.0R floor)
+        target_plan = ai_engine.select_achievement_targets(
+            side=side,
+            entry=entry,
+            sl=sl,
+            origin_tf=origin_tf,
+            origin_type=origin_type,
+            origin_achieved=origin_achieved,
+            opposing_liquidity=payload.opposing_liquidity,
+            opposing_pois=payload.opposing_pois,
+            daily_bias=payload.daily_bias,
+            weekly_bias=payload.weekly_bias,
+            fallback_tp=tp,
+            min_rr=MIN_RR_FILTER,
+        )
+
+        # Suppress alert completely if no structural target achieves >= 3.0R
+        if target_plan["suppressed"]:
+            return {
+                "action": "NEW_TRADE",
+                "status": "SUPPRESSED",
+                "suppressed": True,
+                "reason": target_plan["reason"],
+                "symbol": symbol,
+                "setup": setup,
+                "side": side,
+                "entry": entry,
+                "sl": sl,
+                "origin_tf": origin_tf,
+                "origin_type": origin_type,
+                "origin_achieved": origin_achieved,
+                "telegram_sent": False,
+            }
+
+        tp1_price = payload.tp1_price if payload.tp1_price is not None else target_plan["tp1_price"]
+        tp2_price = payload.tp2_price if payload.tp2_price is not None else target_plan["tp2_price"]
+        final_tp_price = payload.final_tp_price if payload.final_tp_price is not None else target_plan["final_tp_price"]
+        tp1_rr = payload.tp1_rr if payload.tp1_rr is not None else target_plan["tp1_rr"]
+        tp2_rr = payload.tp2_rr if payload.tp2_rr is not None else target_plan["tp2_rr"]
+        final_tp_rr = payload.final_tp_rr if payload.final_tp_rr is not None else target_plan["final_tp_rr"]
+        cycle_path = target_plan["cycle_path"]
+        counter_trend_capped = bool(target_plan["counter_trend_capped"])
+
+        # Terminal TP stored in legacy `tp` column for compatibility
+        effective_tp = float(final_tp_price or tp2_price or tp1_price or tp)
+        rr = float(tp1_rr or computed_rr)
         ts = payload.timestamp.strip() if payload.timestamp else utc_iso_now()
         session_info = classify_ist_session(ts)
 
@@ -1483,13 +1889,20 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 """
                 INSERT INTO trades (
                     timestamp, symbol, setup, tier, side, entry, sl, tp, rr, status,
-                    setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor
+                    setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor,
+                    origin_tf, origin_type, origin_achieved,
+                    tp1_price, tp2_price, final_tp_price, tp1_rr, tp2_rr, final_tp_rr,
+                    cycle_path, counter_trend_capped,
+                    tp1_hit, tp2_hit, final_tp_hit, sl_hit, active_sl, trade_status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 'ACTIVE')
                 """,
                 (
-                    ts, symbol, setup, tier, side, entry, sl, tp, rr,
+                    ts, symbol, setup, tier, side, entry, sl, effective_tp, rr,
                     setup_state, int(htf_achievement), int(ltf_achievement), cycle_type, sl_anchor,
+                    origin_tf, origin_type, int(origin_achieved),
+                    tp1_price, tp2_price, final_tp_price, tp1_rr, tp2_rr, final_tp_rr,
+                    cycle_path, int(counter_trend_capped), sl,
                 ),
             )
             trade_id = cur.lastrowid
@@ -1504,20 +1917,25 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                     INSERT OR IGNORE INTO user_trades (
                         signal_id, user_id, user_name, timestamp, symbol, setup, tier,
                         side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r, source,
-                        setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor
+                        setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor,
+                        origin_tf, origin_achieved, tp1_price, tp2_price, final_tp_price,
+                        tp1_rr, tp2_rr, final_tp_rr, tp1_hit, trade_status
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE', ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'ACTIVE')
                     """,
                     (
                         trade_id, u["user_id"], u["user_name"], ts, symbol,
-                        setup, tier, side, entry, sl, tp, rr,
+                        setup, tier, side, entry, sl, effective_tp, rr,
                         setup_state, int(htf_achievement), int(ltf_achievement), cycle_type, sl_anchor,
+                        origin_tf, int(origin_achieved), tp1_price, tp2_price, final_tp_price,
+                        tp1_rr, tp2_rr, final_tp_rr,
                     ),
                 )
 
         ai_note = ""
         telegram_sent = False
         telegram_detail = "Skipped (notify=false)"
+        telegram_msg_id: Optional[int] = None
         news_warning: Dict[str, Any] = {
             "active": False,
             "window_minutes": 30,
@@ -1531,7 +1949,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             side=side,
             entry=entry,
             sl=sl,
-            tp=tp,
+            tp=effective_tp,
             rr=rr,
             win_rate_summary=win_rates["formatted"],
             ai_note="",
@@ -1544,6 +1962,17 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             ltf_achievement=ltf_achievement,
             cycle_type=cycle_type,
             sl_anchor=sl_anchor,
+            origin_tf=origin_tf,
+            origin_type=origin_type,
+            origin_achieved=origin_achieved,
+            tp1_price=tp1_price,
+            tp2_price=tp2_price,
+            final_tp_price=final_tp_price,
+            tp1_rr=tp1_rr,
+            tp2_rr=tp2_rr,
+            final_tp_rr=final_tp_rr,
+            cycle_path=cycle_path,
+            counter_trend_capped=counter_trend_capped,
         )
 
         if payload.notify:
@@ -1562,7 +1991,7 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 side=side,
                 entry=entry,
                 sl=sl,
-                tp=tp,
+                tp=effective_tp,
                 rr=rr,
                 win_rate_summary=win_rates["formatted"],
                 news_warning=news_warning,
@@ -1573,14 +2002,14 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 cycle_type=cycle_type,
                 sl_anchor=sl_anchor,
             )
-            telegram_sent, telegram_detail = alert_worker.send_webhook_alert(
+            telegram_sent, telegram_detail, telegram_msg_id = alert_worker.send_webhook_alert(
                 symbol=symbol,
                 setup=setup,
                 tier=tier,
                 side=side,
                 entry=entry,
                 sl=sl,
-                tp=tp,
+                tp=effective_tp,
                 rr=rr,
                 win_rate_summary=win_rates["formatted"],
                 ai_note=ai_note,
@@ -1596,7 +2025,24 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 ltf_achievement=ltf_achievement,
                 cycle_type=cycle_type,
                 sl_anchor=sl_anchor,
+                origin_tf=origin_tf,
+                origin_type=origin_type,
+                origin_achieved=origin_achieved,
+                tp1_price=tp1_price,
+                tp2_price=tp2_price,
+                final_tp_price=final_tp_price,
+                tp1_rr=tp1_rr,
+                tp2_rr=tp2_rr,
+                final_tp_rr=final_tp_rr,
+                cycle_path=cycle_path,
+                counter_trend_capped=counter_trend_capped,
             )
+            if telegram_msg_id is not None:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE trades SET telegram_message_id = ? WHERE id = ?",
+                        (int(telegram_msg_id), trade_id),
+                    )
 
         return {
             "action": "NEW_TRADE",
@@ -1610,21 +2056,35 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "htf_achievement": htf_achievement,
             "ltf_achievement": ltf_achievement,
             "cycle_type": cycle_type,
+            "cycle_path": cycle_path,
             "sl_anchor": sl_anchor,
             "mss_1h_confirmed": mss_1h_confirmed,
+            "origin_tf": origin_tf,
+            "origin_type": origin_type,
+            "origin_achieved": origin_achieved,
+            "counter_trend_capped": counter_trend_capped,
             "tier": tier,
             "side": side,
             "entry": entry,
             "sl": sl,
             "sl_price": sl,
-            "tp": tp,
+            "active_sl": sl,
+            "tp": effective_tp,
+            "tp1_price": tp1_price,
+            "tp2_price": tp2_price,
+            "final_tp_price": final_tp_price,
+            "tp1_rr": tp1_rr,
+            "tp2_rr": tp2_rr,
+            "final_tp_rr": final_tp_rr,
             "rr": rr,
             "status": "OPEN",
+            "trade_status": "ACTIVE",
             "win_rates": win_rates,
             "news_warning": news_warning,
             "ai_note": ai_note,
             "telegram_sent": telegram_sent,
             "telegram_detail": telegram_detail,
+            "telegram_message_id": telegram_msg_id,
             "telegram_preview": telegram_preview,
         }
 
@@ -1637,7 +2097,6 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
 
         bar_high = float(payload.high)
         bar_low = float(payload.low)
-        closed_trades: List[Dict[str, Any]] = []
 
         # Silent background evaluation of shadow 1H continuation OBs (no alerts/UI)
         try:
@@ -1645,77 +2104,24 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         except Exception as shadow_exc:
             logger.debug("Shadow OB eval skipped for %s: %s", symbol, shadow_exc)
 
-        with get_db() as conn:
-            open_rows = conn.execute(
-                """
-                SELECT * FROM trades
-                WHERE status = 'OPEN'
-                  AND symbol = ?
-                ORDER BY id ASC
-                """,
-                (symbol,),
-            ).fetchall()
-
-            for row in open_rows:
-                side = str(row["side"]).upper()
-                sl = float(row["sl"])
-                tp = float(row["tp"])
-                new_status: Optional[str] = None
-
-                if side == "LONG":
-                    if bar_high >= tp:
-                        new_status = "WIN"
-                    elif bar_low <= sl:
-                        new_status = "LOSS"
-                elif side == "SHORT":
-                    if bar_low <= tp:
-                        new_status = "WIN"
-                    elif bar_high >= sl:
-                        new_status = "LOSS"
-
-                if new_status is not None:
-                    conn.execute(
-                        "UPDATE trades SET status = ? WHERE id = ?",
-                        (new_status, row["id"]),
-                    )
-                    updated_wr = get_setup_win_rates(conn, row["setup"])
-                    closed_trades.append({
-                        "id": row["id"],
-                        "symbol": row["symbol"],
-                        "setup": row["setup"],
-                        "tier": row["tier"],
-                        "side": side,
-                        "entry": row["entry"],
-                        "sl": sl,
-                        "tp": tp,
-                        "rr": row["rr"],
-                        "status": new_status,
-                        "win_rates": updated_wr,
-                    })
-
-        if payload.notify:
-            for t in closed_trades:
-                alert_worker.send_webhook_close_alert(
-                    symbol=t["symbol"],
-                    setup=t["setup"],
-                    side=t["side"],
-                    status=t["status"],
-                    entry=t["entry"],
-                    sl=t["sl"],
-                    tp=t["tp"],
-                    rr=t["rr"],
-                    win_rate_summary=t["win_rates"]["formatted"],
-                    trade_id=int(t["id"]),
-                )
+        lifecycle_res = evaluate_active_trades_lifecycle(
+            symbol=symbol,
+            candle_high=bar_high,
+            candle_low=bar_low,
+            db_path=DB_PATH,
+            notify=payload.notify,
+        )
 
         return {
             "action": "CLOSE_CHECK",
             "symbol": symbol,
             "high": bar_high,
             "low": bar_low,
-            "checked_open_trades": len(open_rows),
-            "closed_count": len(closed_trades),
-            "closed_trades": closed_trades,
+            "checked_open_trades": lifecycle_res["checked_open_trades"],
+            "closed_count": lifecycle_res["events_count"],
+            "events_count": lifecycle_res["events_count"],
+            "closed_trades": lifecycle_res["events"],
+            "events": lifecycle_res["events"],
         }
 
     raise HTTPException(

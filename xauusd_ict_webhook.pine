@@ -230,12 +230,45 @@ f_auto_htf_bias() =>
     autoBias
 
 // ============================================================================
+// Helper: Latest Unmitigated HTF FVG (Bull & Bear) Open & 50% CE
+// Returns: [bullOpen, bullCE, bearOpen, bearCE]
+// ============================================================================
+f_htf_fvg_state() =>
+    var float bTop = na
+    var float bBot = na
+    var float sTop = na
+    var float sBot = na
+    if low > high[2]
+        bTop := low
+        bBot := high[2]
+    if high < low[2]
+        sTop := low[2]
+        sBot := high
+    // Invalidate on full candle body close past distal edge
+    if not na(bBot) and close < bBot
+        bTop := na
+        bBot := na
+    if not na(sTop) and close > sTop
+        sTop := na
+        sBot := na
+    float bOpen = not na(bTop) ? bTop : na
+    float bCE   = (not na(bTop) and not na(bBot)) ? ((bTop + bBot) * 0.5) : na
+    float sOpen = not na(sBot) ? sBot : na
+    float sCE   = (not na(sTop) and not na(sBot)) ? ((sTop + sBot) * 0.5) : na
+    [bOpen, bCE, sOpen, sCE]
+
+// ============================================================================
 // Multi-Timeframe Security Fetches (non-repainting confirmed bars)
 // ============================================================================
 [r10BullT, r10BullB, r10BullTime, r10BullAch, r10BearT, r10BearB, r10BearTime, r10BearAch, disp10, sw10H, sw10L] = request.security(syminfo.tickerid, "10", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
 [r1hBullT, r1hBullB, r1hBullTime, r1hBullAch, r1hBearT, r1hBearB, r1hBearTime, r1hBearAch, disp1h, sw1hH, sw1hL] = request.security(syminfo.tickerid, "60", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
 [r4hBullT, r4hBullB, r4hBullTime, r4hBullAch, r4hBearT, r4hBearB, r4hBearTime, r4hBearAch, disp4h, sw4hH, sw4hL] = request.security(syminfo.tickerid, "240", f_htf_ob_event(), lookahead=barmerge.lookahead_off)
 [rDBullT,  rDBullB,  rDBullTime,  rDBullAch,  rDBearT,  rDBearB,  rDBearTime,  rDBearAch,  dispD,  swDH,  swDL]  = request.security(syminfo.tickerid, "D",   f_htf_ob_event(), lookahead=barmerge.lookahead_off)
+[rWBullT,  rWBullB,  rWBullTime,  rWBullAch,  rWBearT,  rWBearB,  rWBearTime,  rWBearAch,  dispW,  swWH,  swWL]  = request.security(syminfo.tickerid, "W",   f_htf_ob_event(), lookahead=barmerge.lookahead_off)
+
+[fvg4hBullOpen, fvg4hBullCE, fvg4hBearOpen, fvg4hBearCE] = request.security(syminfo.tickerid, "240", f_htf_fvg_state(), lookahead=barmerge.lookahead_off)
+[fvgDBullOpen,  fvgDBullCE,  fvgDBearOpen,  fvgDBearCE]  = request.security(syminfo.tickerid, "D",   f_htf_fvg_state(), lookahead=barmerge.lookahead_off)
+[fvgWBullOpen,  fvgWBullCE,  fvgWBearOpen,  fvgWBearCE]  = request.security(syminfo.tickerid, "W",   f_htf_fvg_state(), lookahead=barmerge.lookahead_off)
 
 autoDailyBias  = request.security(syminfo.tickerid, "D",   f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
 autoWeeklyBias = request.security(syminfo.tickerid, "W",   f_auto_htf_bias(), lookahead=barmerge.lookahead_off)
@@ -583,9 +616,77 @@ f_latest_15m_ob(bool isBull) =>
     bool  a = found ? array.get(achs, sz - 1) : false
     [found, t, b, a]
 
-// Helper: Build JSON payload for NEW_TRADE with 3-State Achievement & Cycle Metadata
-f_trade_json(string setupName, string setupType, string setupState, string tierName, string sideStr, float entryP, float slP, float tpP, float rrVal, bool htfAch, bool ltfAch, string cycleType, string slAnchor, bool mss1hConf) =>
-    '{"action":"NEW_TRADE","symbol":"' + syminfo.ticker + '","setup":"' + setupName + '","setup_type":"' + setupType + '","setup_state":"' + setupState + '","tier":"' + tierName + '","side":"' + sideStr + '","entry":' + str.tostring(entryP, "#.##") + ',"sl":' + str.tostring(slP, "#.##") + ',"sl_price":' + str.tostring(slP, "#.##") + ',"tp":' + str.tostring(tpP, "#.##") + ',"rr":' + str.tostring(rrVal, "#.##") + ',"htf_achievement":' + (htfAch ? "true" : "false") + ',"ltf_achievement":' + (ltfAch ? "true" : "false") + ',"cycle_type":"' + cycleType + '","sl_anchor":"' + slAnchor + '","mss_1h_confirmed":' + (mss1hConf ? "true" : "false") + '}'
+// Helper: Append a JSON object entry to a comma-delimited array body
+f_json_append(string acc, string item) =>
+    acc == "" ? item : (acc + "," + item)
+
+// Helper: Build JSON array of active opposing liquidity pools (1H, 4H, 1D, 1W BSL/SSL)
+f_opposing_liq_json(string sideStr, float entryP) =>
+    string acc = ""
+    if sideStr == "LONG"
+        if not na(sw1hH) and sw1hH > entryP
+            acc := f_json_append(acc, '{"tf":"1H","type":"BSL","label":"1H BSL","price":' + str.tostring(sw1hH, "#.##") + '}')
+        if not na(sw4hH) and sw4hH > entryP
+            acc := f_json_append(acc, '{"tf":"4H","type":"BSL","label":"4H BSL","price":' + str.tostring(sw4hH, "#.##") + '}')
+        if not na(pdh) and pdh > entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"BSL","label":"PDH (1D BSL)","price":' + str.tostring(pdh, "#.##") + '}')
+        if not na(swDH) and swDH > entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"BSL","label":"1D Swing BSL","price":' + str.tostring(swDH, "#.##") + '}')
+        if not na(pwh) and pwh > entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"BSL","label":"PWH (1W BSL)","price":' + str.tostring(pwh, "#.##") + '}')
+        if not na(swWH) and swWH > entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"BSL","label":"1W Swing BSL","price":' + str.tostring(swWH, "#.##") + '}')
+    else
+        if not na(sw1hL) and sw1hL < entryP
+            acc := f_json_append(acc, '{"tf":"1H","type":"SSL","label":"1H SSL","price":' + str.tostring(sw1hL, "#.##") + '}')
+        if not na(sw4hL) and sw4hL < entryP
+            acc := f_json_append(acc, '{"tf":"4H","type":"SSL","label":"4H SSL","price":' + str.tostring(sw4hL, "#.##") + '}')
+        if not na(pdl) and pdl < entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"SSL","label":"PDL (1D SSL)","price":' + str.tostring(pdl, "#.##") + '}')
+        if not na(swDL) and swDL < entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"SSL","label":"1D Swing SSL","price":' + str.tostring(swDL, "#.##") + '}')
+        if not na(pwl) and pwl < entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"SSL","label":"PWL (1W SSL)","price":' + str.tostring(pwl, "#.##") + '}')
+        if not na(swWL) and swWL < entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"SSL","label":"1W Swing SSL","price":' + str.tostring(swWL, "#.##") + '}')
+    "[" + acc + "]"
+
+// Helper: Build JSON array of unmitigated opposing POIs (4H, 1D, 1W FVGs and OBs)
+f_opposing_pois_json(string sideStr, float entryP) =>
+    string acc = ""
+    if sideStr == "LONG"
+        if not na(fvg4hBearOpen) and fvg4hBearOpen > entryP
+            acc := f_json_append(acc, '{"tf":"4H","type":"FVG","label":"4H Bearish FVG","open":' + str.tostring(fvg4hBearOpen, "#.##") + ',"ce":' + str.tostring(fvg4hBearCE, "#.##") + '}')
+        if not na(fvgDBearOpen) and fvgDBearOpen > entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"FVG","label":"1D Bearish FVG","open":' + str.tostring(fvgDBearOpen, "#.##") + ',"ce":' + str.tostring(fvgDBearCE, "#.##") + '}')
+        if not na(fvgWBearOpen) and fvgWBearOpen > entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"FVG","label":"1W Bearish FVG","open":' + str.tostring(fvgWBearOpen, "#.##") + ',"ce":' + str.tostring(fvgWBearCE, "#.##") + '}')
+        if not na(r4hBearB) and r4hBearB > entryP
+            acc := f_json_append(acc, '{"tf":"4H","type":"OB","label":"4H Bearish OB","open":' + str.tostring(r4hBearB, "#.##") + '}')
+        if not na(rDBearB) and rDBearB > entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"OB","label":"1D Bearish OB","open":' + str.tostring(rDBearB, "#.##") + '}')
+        if not na(rWBearB) and rWBearB > entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"OB","label":"1W Bearish OB","open":' + str.tostring(rWBearB, "#.##") + '}')
+    else
+        if not na(fvg4hBullOpen) and fvg4hBullOpen < entryP
+            acc := f_json_append(acc, '{"tf":"4H","type":"FVG","label":"4H Bullish FVG","open":' + str.tostring(fvg4hBullOpen, "#.##") + ',"ce":' + str.tostring(fvg4hBullCE, "#.##") + '}')
+        if not na(fvgDBullOpen) and fvgDBullOpen < entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"FVG","label":"1D Bullish FVG","open":' + str.tostring(fvgDBullOpen, "#.##") + ',"ce":' + str.tostring(fvgDBullCE, "#.##") + '}')
+        if not na(fvgWBullOpen) and fvgWBullOpen < entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"FVG","label":"1W Bullish FVG","open":' + str.tostring(fvgWBullOpen, "#.##") + ',"ce":' + str.tostring(fvgWBullCE, "#.##") + '}')
+        if not na(r4hBullT) and r4hBullT < entryP
+            acc := f_json_append(acc, '{"tf":"4H","type":"OB","label":"4H Bullish OB","open":' + str.tostring(r4hBullT, "#.##") + '}')
+        if not na(rDBullT) and rDBullT < entryP
+            acc := f_json_append(acc, '{"tf":"1D","type":"OB","label":"1D Bullish OB","open":' + str.tostring(rDBullT, "#.##") + '}')
+        if not na(rWBullT) and rWBullT < entryP
+            acc := f_json_append(acc, '{"tf":"1W","type":"OB","label":"1W Bullish OB","open":' + str.tostring(rWBullT, "#.##") + '}')
+    "[" + acc + "]"
+
+// Helper: Build JSON payload for NEW_TRADE with Origin TF/Type/Achievement & Opposing Liquidity/POIs
+f_trade_json(string setupName, string setupType, string setupState, string tierName, string sideStr, float entryP, float slP, float tpP, float rrVal, bool htfAch, bool ltfAch, string cycleType, string slAnchor, bool mss1hConf, string originTf, string originType, bool originAch) =>
+    string oppLiqJson  = f_opposing_liq_json(sideStr, entryP)
+    string oppPoisJson = f_opposing_pois_json(sideStr, entryP)
+    '{"action":"NEW_TRADE","symbol":"' + syminfo.ticker + '","setup":"' + setupName + '","setup_type":"' + setupType + '","setup_state":"' + setupState + '","tier":"' + tierName + '","side":"' + sideStr + '","entry":' + str.tostring(entryP, "#.##") + ',"sl":' + str.tostring(slP, "#.##") + ',"sl_price":' + str.tostring(slP, "#.##") + ',"tp":' + str.tostring(tpP, "#.##") + ',"rr":' + str.tostring(rrVal, "#.##") + ',"htf_achievement":' + (htfAch ? "true" : "false") + ',"ltf_achievement":' + (ltfAch ? "true" : "false") + ',"cycle_type":"' + cycleType + '","sl_anchor":"' + slAnchor + '","mss_1h_confirmed":' + (mss1hConf ? "true" : "false") + ',"origin_tf":"' + originTf + '","origin_type":"' + originType + '","origin_achieved":' + (originAch ? "true" : "false") + ',"daily_bias":"' + dailyBias + '","weekly_bias":"' + weeklyBias + '","opposing_liquidity":' + oppLiqJson + ',"opposing_pois":' + oppPoisJson + '}'
 
 // ============================================================================
 // Evaluate 3-State Execution Machine on Confirmed 15m Bar Close
@@ -603,6 +704,9 @@ bool   firedLtfAch     = false
 string firedCycleType  = "NONE"
 string firedSlAnchor   = "15M_OB"
 bool   firedMss1h      = false
+string firedOriginTf   = "1H"
+string firedOriginType = "OB"
+bool   firedOriginAch  = false
 
 // --- STATES A & B: Daily/4H POI evaluated across active 1H OB pool ---
 if barstate.isconfirmed and dailyBias != "None"
@@ -665,19 +769,22 @@ if barstate.isconfirmed and dailyBias != "None"
                 float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
 
                 if slValid and rrVal >= minRR
-                    firedSetup     := candSetup
-                    firedSetupType := candType
-                    firedState     := candState
-                    firedTier      := candTier
-                    firedSide      := dSide
-                    firedSL        := candSL
-                    firedTP        := tpPrice
-                    firedRR        := rrVal
-                    firedHtfAch    := htfAchNow
-                    firedLtfAch    := ltfAchFlag
-                    firedCycleType := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
-                    firedSlAnchor  := candAnchor
-                    firedMss1h     := h1MssConf
+                    firedSetup      := candSetup
+                    firedSetupType  := candType
+                    firedState      := candState
+                    firedTier       := candTier
+                    firedSide       := dSide
+                    firedSL         := candSL
+                    firedTP         := tpPrice
+                    firedRR         := rrVal
+                    firedHtfAch     := htfAchNow
+                    firedLtfAch     := ltfAchFlag
+                    firedCycleType  := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
+                    firedSlAnchor   := candAnchor
+                    firedMss1h      := h1MssConf
+                    firedOriginTf   := (activeCycleType == "DH_DL_SWEEP" or htfDailyAch) ? "1D" : "1H"
+                    firedOriginType := activeCycleType == "DH_DL_SWEEP" ? "SWEEP" : "OB"
+                    firedOriginAch  := activeCycleType == "DH_DL_SWEEP" ? (h1MssConf or (isDailyBull ? dispD == 1 : dispD == -1)) : htfAchNow
                     array.set(dFired, i, true)
 
 // --- WEEKLY 4H OB Check (States A & B) ---
@@ -718,19 +825,23 @@ if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
                 float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
 
                 if slValid and rrVal >= minRR
-                    firedSetup     := use1hAnchor ? "Weekly_4H_OB_1H_MSS_StateB" : "Weekly_4H_OB_15m_DE_StateA"
-                    firedSetupType := "INITIAL_REVERSAL"
-                    firedState     := use1hAnchor ? "STATE_B_NO_ACH_MSS" : "STATE_A_HTF_ACH"
-                    firedTier      := "A+"
-                    firedSide      := wSide
-                    firedSL        := slPrice
-                    firedTP        := tpPrice
-                    firedRR        := rrVal
-                    firedHtfAch    := htfAchW
-                    firedLtfAch    := ltfAchW
-                    firedCycleType := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
-                    firedSlAnchor  := use1hAnchor ? "1H_OB" : "15M_OB"
-                    firedMss1h     := w1hMssConf
+                    firedSetup      := use1hAnchor ? "Weekly_4H_OB_1H_MSS_StateB" : "Weekly_4H_OB_15m_DE_StateA"
+                    firedSetupType  := "INITIAL_REVERSAL"
+                    firedState      := use1hAnchor ? "STATE_B_NO_ACH_MSS" : "STATE_A_HTF_ACH"
+                    firedTier       := "A+"
+                    firedSide       := wSide
+                    firedSL         := slPrice
+                    firedTP         := tpPrice
+                    firedRR         := rrVal
+                    firedHtfAch     := htfAchW
+                    firedLtfAch     := ltfAchW
+                    firedCycleType  := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
+                    firedSlAnchor   := use1hAnchor ? "1H_OB" : "15M_OB"
+                    firedMss1h      := w1hMssConf
+                    bool wObAch     = isWeeklyBull ? rWBullAch : rWBearAch
+                    firedOriginTf   := (activeCycleType == "LIQ_TO_LIQ" or wObAch) ? "1W" : "4H"
+                    firedOriginType := activeCycleType == "LIQ_TO_LIQ" ? "SWEEP" : "OB"
+                    firedOriginAch  := activeCycleType == "LIQ_TO_LIQ" ? (w1hMssConf or (isWeeklyBull ? disp4h == 1 or dispW == 1 : disp4h == -1 or dispW == -1)) : (htfAchW or wObAch)
                     array.set(wFired, i, true)
 
 // --- STATE C: Cycle Completion & Continuation Pyramiding ---
@@ -783,25 +894,29 @@ if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and c
         float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
 
         if slValid and rrVal >= minRR
-            firedSetup     := "Continuation_Pyramid_" + activeCycleType
-            firedSetupType := "CONTINUATION_PYRAMID"
-            firedState     := "STATE_C_PYRAMID"
-            firedTier      := "A+"
-            firedSide      := pSide
-            firedSL        := pSlBase
-            firedTP        := tpPrice
-            firedRR        := rrVal
-            firedHtfAch    := isPyrBull ? rDBullAch : rDBearAch
-            firedLtfAch    := true
-            firedCycleType := activeCycleType
-            firedSlAnchor  := "15M_OB"
-            firedMss1h     := isPyrBull ? bull1hMssAfterTap : bear1hMssAfterTap
+            firedSetup      := "Continuation_Pyramid_" + activeCycleType
+            firedSetupType  := "CONTINUATION_PYRAMID"
+            firedState      := "STATE_C_PYRAMID"
+            firedTier       := "A+"
+            firedSide       := pSide
+            firedSL         := pSlBase
+            firedTP         := tpPrice
+            firedRR         := rrVal
+            firedHtfAch     := isPyrBull ? rDBullAch : rDBearAch
+            firedLtfAch     := true
+            firedCycleType  := activeCycleType
+            firedSlAnchor   := "15M_OB"
+            firedMss1h      := isPyrBull ? bull1hMssAfterTap : bear1hMssAfterTap
+            bool pIsSweep   = activeCycleType == "DH_DL_SWEEP" or activeCycleType == "LIQ_TO_LIQ"
+            firedOriginTf   := activeCycleType == "LIQ_TO_LIQ" ? "1W" : (activeCycleType == "DH_DL_SWEEP" ? "1D" : "1H")
+            firedOriginType := pIsSweep ? "SWEEP" : "OB"
+            firedOriginAch  := pIsSweep ? firedMss1h : firedHtfAch
 
 // ============================================================================
 // Emit Webhook Alerts (once per 15m bar close)
 // ============================================================================
 if barstate.isconfirmed and firedSetup != ""
-    string tradePayload = f_trade_json(firedSetup, firedSetupType, firedState, firedTier, firedSide, close, firedSL, firedTP, firedRR, firedHtfAch, firedLtfAch, firedCycleType, firedSlAnchor, firedMss1h)
+    string tradePayload = f_trade_json(firedSetup, firedSetupType, firedState, firedTier, firedSide, close, firedSL, firedTP, firedRR, firedHtfAch, firedLtfAch, firedCycleType, firedSlAnchor, firedMss1h, firedOriginTf, firedOriginType, firedOriginAch)
     alert(tradePayload, alert.freq_once_per_bar_close)
 
     if showVisuals
