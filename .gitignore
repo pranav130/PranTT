@@ -15,7 +15,7 @@ __pycache__/
 alert_history.json
 trade_journal.csv
 *.log
-!xauusd_trades.db
+*.db
 temp_setup.png
 
 # OS / Editor files
@@ -23,3 +23,4 @@ temp_setup.png
 Thumbs.db
 .vscode/
 .idea/
+.neon/

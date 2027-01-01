@@ -442,13 +442,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
         """
         SELECT DISTINCT COALESCE(NULLIF(TRIM(setup_state), ''), 'LEGACY_UNCLASSIFIED') AS state_key
         FROM trades
-        ORDER BY
-            CASE COALESCE(NULLIF(TRIM(setup_state), ''), 'LEGACY_UNCLASSIFIED')
-                WHEN 'STATE_A_HTF_ACH' THEN 1
-                WHEN 'STATE_B_NO_ACH_MSS' THEN 2
-                WHEN 'STATE_C_PYRAMID' THEN 3
-                ELSE 4
-            END
+        ORDER BY state_key
         """
     ).fetchall()
 
