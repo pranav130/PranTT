@@ -739,11 +739,19 @@ def review_webhook_setup(
     ltf_achievement: Optional[bool] = None,
     cycle_type: Optional[str] = None,
     sl_anchor: Optional[str] = None,
+    order_type: Optional[str] = None,
+    entry_mode: Optional[str] = None,
+    limit_entry_price: Optional[float] = None,
+    current_price: Optional[float] = None,
+    sl_distance: Optional[float] = None,
+    risk_pips: Optional[float] = None,
+    limit_expiry: Optional[str] = None,
+    entry_reason: Optional[str] = None,
 ) -> str:
     """
-    Generate a concise Gemini note for an incoming TradingView ICT/SMC webhook alert,
+    Generate a concise Gemini note for an incoming TradingView ICT/SMC Limit Order alert,
     incorporating historical All-Time and Last 90-Day win rates, 3-state Achievement
-    & Cycle Continuation context, and optional ±30m high-impact USD/BTC news warnings.
+    & Cycle Continuation context, minimum Stop-Loss metrics, and optional ±30m news warnings.
     """
     warn_line = ""
     if news_warning and news_warning.get("active"):
@@ -760,21 +768,32 @@ def review_webhook_setup(
             f"- Achievement: HTF={htf_lbl}, LTF={ltf_lbl}\n"
             f"- Cycle Context: {cycle_type or 'NONE'} | SL Anchor: {sl_anchor or '15M_OB'}\n"
         )
+    eff_order_type = (order_type or ("BUY LIMIT" if side.upper() == "LONG" else "SELL LIMIT")).upper()
+    eff_entry = float(limit_entry_price if limit_entry_price is not None else entry)
+    eff_sl_dist = float(sl_distance) if sl_distance is not None else round(abs(eff_entry - float(sl)), 2)
+    eff_risk_pips = float(risk_pips) if risk_pips is not None else round(eff_sl_dist * 10.0, 1)
+    cur_line = f"- Current Market Price: {current_price}\n" if current_price is not None else ""
+    expiry_line = f"- Cancel Pending If: {limit_expiry}\n" if limit_expiry else ""
+    reason_line = f"- Limit Entry Trigger: {entry_reason}\n" if entry_reason else ""
     prompt = (
-        f"A TradingView ICT/SMC webhook alert just fired at { _to_ist_str(datetime.now(timezone.utc)) }.\n"
+        f"A TradingView ICT/SMC LIMIT ORDER webhook alert just fired at { _to_ist_str(datetime.now(timezone.utc)) }.\n"
         f"- Symbol: {symbol}\n"
         f"- Setup: {setup}\n"
         f"- Tier: {tier}\n"
-        f"- Side: {side}\n"
+        f"- Action / Order Type: {eff_order_type} (DO NOT describe as market entry)\n"
+        f"- Entry Mode: {entry_mode or 'OB_PROXIMAL'}\n"
+        f"{reason_line}"
         f"{state_lines}"
-        f"- Entry: {entry}\n"
-        f"- Stop-Loss: {sl}\n"
+        f"- Limit Entry Price: {eff_entry}\n"
+        f"{cur_line}"
+        f"- Minimum Stop-Loss: {sl} (Risk: {eff_sl_dist:.2f} pts / {eff_risk_pips:.1f} pips)\n"
         f"- Take-Profit: {tp}\n"
-        f"- Risk-to-Reward: {rr:.2f}:1\n"
+        f"- Risk-to-Reward (from Limit): {rr:.2f}:1\n"
+        f"{expiry_line}"
         f"- Historical Performance: {win_rate_summary}\n"
         f"{warn_line}\n"
         "In 1 short sentence strictly under 18 words (plain text, no markdown bullets), "
-        "summarize why this setup fires and its quality (mention volatility briefly if NEWS WARNING is present)."
+        "summarize this pending limit setup quality and tight SL logic (mention volatility briefly if NEWS WARNING is present)."
     )
     try:
         client = _get_client()

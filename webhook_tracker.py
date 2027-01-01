@@ -63,7 +63,11 @@ VALID_SETUP_STATES = (
     "STATE_B_NO_ACH_MSS",
     "STATE_C_PYRAMID",
 )
-VALID_SL_ANCHORS = ("15M_OB", "1H_OB")
+VALID_SL_ANCHORS = ("10M_OB", "15M_OB", "1H_OB")
+DEFAULT_LIMIT_EXPIRY = "Valid until opposing liquidity/POI hit or session end"
+VALID_ORDER_TYPES = ("BUY LIMIT", "SELL LIMIT", "MARKET")
+VALID_ENTRY_MODES = ("OB_PROXIMAL", "OB_50_CE")
+XAUUSD_PIP_MULT = 10.0
 _scan_lock = threading.Lock()
 _scan_running = False
 _last_scan_started_ts = 0.0
@@ -192,6 +196,20 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("active_sl", "ALTER TABLE trades ADD COLUMN active_sl REAL"),
             ("trade_status", "ALTER TABLE trades ADD COLUMN trade_status TEXT"),
             ("telegram_message_id", "ALTER TABLE trades ADD COLUMN telegram_message_id INTEGER"),
+            ("order_type", "ALTER TABLE trades ADD COLUMN order_type TEXT"),
+            ("entry_mode", "ALTER TABLE trades ADD COLUMN entry_mode TEXT"),
+            ("fill_status", "ALTER TABLE trades ADD COLUMN fill_status TEXT"),
+            ("limit_entry_price", "ALTER TABLE trades ADD COLUMN limit_entry_price REAL"),
+            ("limit_expiry", "ALTER TABLE trades ADD COLUMN limit_expiry TEXT"),
+            ("current_price_at_signal", "ALTER TABLE trades ADD COLUMN current_price_at_signal REAL"),
+            ("sl_distance", "ALTER TABLE trades ADD COLUMN sl_distance REAL"),
+            ("risk_pips", "ALTER TABLE trades ADD COLUMN risk_pips REAL"),
+            ("rr_ratio", "ALTER TABLE trades ADD COLUMN rr_ratio REAL"),
+            ("sl_tight", "ALTER TABLE trades ADD COLUMN sl_tight REAL"),
+            ("sl_safe", "ALTER TABLE trades ADD COLUMN sl_safe REAL"),
+            ("filled_at", "ALTER TABLE trades ADD COLUMN filled_at TEXT"),
+            ("cancelled_at", "ALTER TABLE trades ADD COLUMN cancelled_at TEXT"),
+            ("cancel_reason", "ALTER TABLE trades ADD COLUMN cancel_reason TEXT"),
         )
         for col_name, ddl in migrations:
             if col_name not in existing_cols:
@@ -207,6 +225,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 WHEN 'WIN' THEN 'CLOSED_WIN'
                 WHEN 'LOSS' THEN 'CLOSED_SL'
                 WHEN 'BE' THEN 'CLOSED_BE'
+                WHEN 'PENDING_LIMIT' THEN 'PENDING_LIMIT'
+                WHEN 'CANCELLED_MISSED' THEN 'CANCELLED_MISSED'
                 ELSE 'ACTIVE'
             END
             WHERE trade_status IS NULL OR TRIM(trade_status) = ''
@@ -216,6 +236,9 @@ def init_db(db_path: Path = DB_PATH) -> None:
         conn.execute("UPDATE trades SET tp2_hit = 0 WHERE tp2_hit IS NULL")
         conn.execute("UPDATE trades SET final_tp_hit = 0 WHERE final_tp_hit IS NULL")
         conn.execute("UPDATE trades SET sl_hit = 0 WHERE sl_hit IS NULL")
+        conn.execute("UPDATE trades SET order_type = 'MARKET' WHERE order_type IS NULL OR TRIM(order_type) = ''")
+        conn.execute("UPDATE trades SET fill_status = 'FILLED' WHERE fill_status IS NULL OR TRIM(fill_status) = ''")
+        conn.execute("UPDATE trades SET limit_entry_price = entry WHERE limit_entry_price IS NULL AND entry IS NOT NULL")
 
         # Multi-tenant user profiles table
         conn.execute(
@@ -293,6 +316,10 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("final_tp_hit", "ALTER TABLE user_trades ADD COLUMN final_tp_hit INTEGER DEFAULT 0"),
             ("sl_hit", "ALTER TABLE user_trades ADD COLUMN sl_hit INTEGER DEFAULT 0"),
             ("trade_status", "ALTER TABLE user_trades ADD COLUMN trade_status TEXT"),
+            ("order_type", "ALTER TABLE user_trades ADD COLUMN order_type TEXT"),
+            ("entry_mode", "ALTER TABLE user_trades ADD COLUMN entry_mode TEXT"),
+            ("fill_status", "ALTER TABLE user_trades ADD COLUMN fill_status TEXT"),
+            ("limit_entry_price", "ALTER TABLE user_trades ADD COLUMN limit_entry_price REAL"),
         )
         for col_name, ddl in ut_migrations:
             if col_name not in ut_cols:
@@ -300,6 +327,10 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 if col_name == "source":
                     added_source_col = True
                 logger.info("Migrated user_trades table: added column '%s'", col_name)
+
+        conn.execute("UPDATE user_trades SET order_type = 'MARKET' WHERE order_type IS NULL OR TRIM(order_type) = ''")
+        conn.execute("UPDATE user_trades SET fill_status = 'FILLED' WHERE fill_status IS NULL OR TRIM(fill_status) = ''")
+        conn.execute("UPDATE user_trades SET limit_entry_price = entry WHERE limit_entry_price IS NULL AND entry IS NOT NULL")
 
         # Mark the 112 pre-existing migrated backtest rows (id 1..142) as 'BACKTEST'
         if added_source_col:
@@ -360,13 +391,50 @@ def _calc_win_rate_bucket(wins: int, losses: int) -> Dict[str, Any]:
     }
 
 
+def get_fill_rate_stats(
+    conn: sqlite3.Connection,
+    setup: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Compute fill-rate statistics separately from win-rate calculations:
+    counts PENDING_LIMIT, FILLED, and CANCELLED_MISSED limit orders.
+    """
+    where_setup = " AND setup = ?" if setup else ""
+    params: tuple[Any, ...] = (setup,) if setup else ()
+    row = conn.execute(
+        f"""
+        SELECT
+            SUM(CASE WHEN UPPER(COALESCE(fill_status, 'FILLED')) = 'PENDING_LIMIT' THEN 1 ELSE 0 END) AS pending,
+            SUM(CASE WHEN UPPER(COALESCE(fill_status, 'FILLED')) = 'FILLED' THEN 1 ELSE 0 END) AS filled,
+            SUM(CASE WHEN UPPER(COALESCE(fill_status, 'FILLED')) = 'CANCELLED_MISSED' THEN 1 ELSE 0 END) AS cancelled_missed
+        FROM trades
+        WHERE UPPER(COALESCE(order_type, '')) IN ('BUY LIMIT', 'SELL LIMIT'){where_setup}
+        """,
+        params,
+    ).fetchone()
+    pending = int(row["pending"] or 0)
+    filled = int(row["filled"] or 0)
+    cancelled = int(row["cancelled_missed"] or 0)
+    resolved = filled + cancelled
+    total_limits = pending + filled + cancelled
+    fill_rate_pct = round((filled / resolved) * 100.0, 1) if resolved > 0 else 0.0
+    return {
+        "pending_limit": pending,
+        "filled": filled,
+        "cancelled_missed": cancelled,
+        "resolved_limit_orders": resolved,
+        "total_limit_orders": total_limits,
+        "fill_rate_pct": fill_rate_pct,
+    }
+
+
 def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
     """
     Compute BOTH:
-    - All-Time Win Rate across all historical WIN/LOSS rows for `setup`
+    - All-Time Win Rate across all filled historical WIN/LOSS rows for `setup`
     - Last 90-Day Win Rate where timestamp >= datetime('now', '-90 days')
-    Uses SQLite's `datetime(timestamp)` so ISO-8601 'T'/'Z' compares accurately
-    against `datetime('now', '-90 days')`.
+    Only trades that were actually filled (`fill_status = 'FILLED'`) are counted.
+    Fill rate for pending limit orders is returned separately.
     """
     all_row = conn.execute(
         """
@@ -376,6 +444,7 @@ def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
         FROM trades
         WHERE setup = ?
           AND status IN ('WIN', 'LOSS')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
         """,
         (setup,),
     ).fetchone()
@@ -388,6 +457,7 @@ def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
         FROM trades
         WHERE setup = ?
           AND status IN ('WIN', 'LOSS')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
           AND datetime(timestamp) >= datetime('now', '-90 days')
         """,
         (setup,),
@@ -395,6 +465,7 @@ def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
 
     all_time = _calc_win_rate_bucket(int(all_row["wins"] or 0), int(all_row["losses"] or 0))
     last_90d = _calc_win_rate_bucket(int(d90_row["wins"] or 0), int(d90_row["losses"] or 0))
+    fill_stats = get_fill_rate_stats(conn, setup=setup)
 
     pnl_row = conn.execute(
         """
@@ -404,6 +475,7 @@ def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
         FROM trades
         WHERE setup = ?
           AND status IN ('WIN', 'LOSS')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
         """,
         (setup,),
     ).fetchone()
@@ -428,6 +500,7 @@ def get_setup_win_rates(conn: sqlite3.Connection, setup: str) -> Dict[str, Any]:
         "net_r": net_r,
         "all_time": all_time,
         "last_90d": last_90d,
+        "fill_rate": fill_stats,
         "formatted": f"{all_str} | {d90_str}",
     }
 
@@ -460,6 +533,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
                 SELECT status, rr, actual_r FROM trades
                 WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
                   AND status IN ('WIN', 'LOSS', 'BE')
+                  AND COALESCE(fill_status, 'FILLED') = 'FILLED'
                 """
             ).fetchall()
             d90_rows = conn.execute(
@@ -467,6 +541,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
                 SELECT status, rr, actual_r FROM trades
                 WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
                   AND status IN ('WIN', 'LOSS', 'BE')
+                  AND COALESCE(fill_status, 'FILLED') = 'FILLED'
                   AND datetime(timestamp) >= datetime('now', '-90 days')
                 """
             ).fetchall()
@@ -475,6 +550,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
                 SELECT AVG(rr) AS avg_rr FROM trades
                 WHERE (setup_state IS NULL OR TRIM(setup_state) = '')
                   AND status IN ('WIN', 'LOSS')
+                  AND COALESCE(fill_status, 'FILLED') = 'FILLED'
                 """
             ).fetchone()
             open_cnt = conn.execute(
@@ -489,6 +565,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
                 """
                 SELECT status, rr, actual_r FROM trades
                 WHERE setup_state = ? AND status IN ('WIN', 'LOSS', 'BE')
+                  AND COALESCE(fill_status, 'FILLED') = 'FILLED'
                 """,
                 (state_key,),
             ).fetchall()
@@ -497,6 +574,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
                 SELECT status, rr, actual_r FROM trades
                 WHERE setup_state = ?
                   AND status IN ('WIN', 'LOSS', 'BE')
+                  AND COALESCE(fill_status, 'FILLED') = 'FILLED'
                   AND datetime(timestamp) >= datetime('now', '-90 days')
                 """,
                 (state_key,),
@@ -505,6 +583,7 @@ def get_setup_state_win_rates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
                 """
                 SELECT AVG(rr) AS avg_rr FROM trades
                 WHERE setup_state = ? AND status IN ('WIN', 'LOSS')
+                  AND COALESCE(fill_status, 'FILLED') = 'FILLED'
                 """,
                 (state_key,),
             ).fetchone()
@@ -672,14 +751,19 @@ def _bucket_from_rows(rows: List[sqlite3.Row]) -> Dict[str, Any]:
 
 
 def get_overall_and_discipline_stats(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """Compute All-Time, Last 90-Day, Rule-Followed vs. Rule-Broken stats + EMOTIONAL_SKIP count."""
+    """Compute All-Time, Last 90-Day (filled trades only), Rule-Followed vs. Rule-Broken stats + EMOTIONAL_SKIP count + separate fill rate."""
     all_rows = conn.execute(
-        "SELECT status, rr, actual_r FROM trades WHERE status IN ('WIN', 'LOSS', 'BE')"
+        """
+        SELECT status, rr, actual_r FROM trades
+        WHERE status IN ('WIN', 'LOSS', 'BE')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
+        """
     ).fetchall()
     d90_rows = conn.execute(
         """
         SELECT status, rr, actual_r FROM trades
         WHERE status IN ('WIN', 'LOSS', 'BE')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
           AND datetime(timestamp) >= datetime('now', '-90 days')
         """
     ).fetchall()
@@ -688,6 +772,7 @@ def get_overall_and_discipline_stats(conn: sqlite3.Connection) -> Dict[str, Any]
         SELECT status, rr, actual_r FROM trades
         WHERE discipline_tag = 'RULE_FOLLOWED'
           AND status IN ('WIN', 'LOSS', 'BE')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
         """
     ).fetchall()
     broken_rows = conn.execute(
@@ -695,6 +780,7 @@ def get_overall_and_discipline_stats(conn: sqlite3.Connection) -> Dict[str, Any]
         SELECT status, rr, actual_r FROM trades
         WHERE discipline_tag IN ('FOMO_CHASE', 'EARLY_EXIT', 'MOVED_SL')
           AND status IN ('WIN', 'LOSS', 'BE')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
         """
     ).fetchall()
     skip_row = conn.execute(
@@ -704,6 +790,7 @@ def get_overall_and_discipline_stats(conn: sqlite3.Connection) -> Dict[str, Any]
     return {
         "all_time": _bucket_from_rows(all_rows),
         "last_90d": _bucket_from_rows(d90_rows),
+        "fill_rate": get_fill_rate_stats(conn),
         "discipline": {
             "rule_followed": _bucket_from_rows(followed_rows),
             "rule_broken": _bucket_from_rows(broken_rows),
@@ -773,7 +860,8 @@ def _compute_user_stats_bucket(
     all_rows = conn.execute(
         f"""
         SELECT status, rr, actual_r FROM user_trades
-        WHERE user_id = ? AND status IN ('WIN', 'LOSS', 'BE'){src_clause}
+        WHERE user_id = ? AND status IN ('WIN', 'LOSS', 'BE')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'{src_clause}
         """,
         base_params,
     ).fetchall()
@@ -782,6 +870,7 @@ def _compute_user_stats_bucket(
         SELECT status, rr, actual_r FROM user_trades
         WHERE user_id = ?
           AND status IN ('WIN', 'LOSS', 'BE')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
           AND datetime(timestamp) >= datetime('now', '-90 days'){src_clause}
         """,
         base_params,
@@ -1179,11 +1268,25 @@ class WebhookPayload(BaseModel):
     )
     tier: Optional[str] = Field(default="Standard")
     side: Optional[str] = None
+    order_type: Optional[str] = Field(default=None, description="BUY LIMIT | SELL LIMIT")
+    entry_mode: Optional[str] = Field(default=None, description="OB_PROXIMAL | OB_50_CE")
+    limit_entry_price: Optional[float] = None
     entry: Optional[float] = None
+    current_price: Optional[float] = None
+    ob_top: Optional[float] = None
+    ob_bottom: Optional[float] = None
+    nested_fvg_edge: Optional[float] = None
     sl: Optional[float] = None
     sl_price: Optional[float] = None
+    sl_tight: Optional[float] = None
+    sl_safe: Optional[float] = None
+    sl_distance: Optional[float] = None
+    risk_pips: Optional[float] = None
     tp: Optional[float] = None
     rr: Optional[float] = None
+    rr_ratio: Optional[float] = None
+    limit_expiry: Optional[str] = None
+    entry_reason: Optional[str] = None
     htf_achievement: Optional[bool] = None
     ltf_achievement: Optional[bool] = None
     cycle_type: Optional[str] = None
@@ -1283,8 +1386,8 @@ def validate_3state_trade_payload(
         ltf_ach = bool(ltf_ach) if ltf_ach is not None else False
         mss_1h = True
         setup_type = raw_type or "MSS_REVERSAL"
-        # Enforce 1H OB stop-loss anchor for State B
-        sl_anchor = "1H_OB"
+        # Allow either tight 15M_OB or safe 1H_OB stop-loss anchor for State B (must still clear >= 3:1 R:R)
+        sl_anchor = sl_anchor if sl_anchor in VALID_SL_ANCHORS else "1H_OB"
 
     else:  # STATE_C_PYRAMID
         if ltf_ach is False:
@@ -1379,14 +1482,19 @@ def stats(user_id: Optional[str] = None) -> Dict[str, Any]:
         by_session = get_session_stats(conn)
         summary = get_overall_and_discipline_stats(conn)
         open_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades WHERE status = 'OPEN'").fetchone()["cnt"]
+        pending_count = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM trades WHERE COALESCE(trade_status, status) = 'PENDING_LIMIT'"
+        ).fetchone()["cnt"]
         total_count = conn.execute("SELECT COUNT(*) AS cnt FROM trades").fetchone()["cnt"]
         profile_rows = conn.execute("SELECT user_id FROM user_profiles ORDER BY rowid ASC").fetchall()
         users_summary = {r["user_id"]: get_user_stats(conn, r["user_id"]) for r in profile_rows}
     return {
         "total_trades": int(total_count),
         "open_trades": int(open_count),
+        "pending_limit_trades": int(pending_count),
         "all_time": summary["all_time"],
         "last_90d": summary["last_90d"],
+        "fill_rate": summary["fill_rate"],
         "discipline": summary["discipline"],
         "setup_states": by_setup_state,
         "setups": by_setup,
@@ -1496,6 +1604,7 @@ def _overall_win_rate_pct(conn: sqlite3.Connection) -> float:
             SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) AS losses
         FROM trades
         WHERE status IN ('WIN', 'LOSS')
+          AND COALESCE(fill_status, 'FILLED') = 'FILLED'
         """
     ).fetchone()
     wins = int(row["wins"] or 0)
@@ -1539,8 +1648,8 @@ def evaluate_active_trades_lifecycle(
             """
             SELECT * FROM trades
             WHERE symbol = ?
-              AND COALESCE(trade_status, CASE WHEN status = 'OPEN' THEN 'ACTIVE' ELSE '' END)
-                  IN ('ACTIVE', 'TP1_HIT', 'TP2_HIT')
+              AND COALESCE(trade_status, CASE WHEN status = 'OPEN' THEN 'ACTIVE' ELSE status END)
+                  IN ('PENDING_LIMIT', 'ACTIVE', 'TP1_HIT', 'TP2_HIT')
             ORDER BY id ASC
             """,
             (sym,),
@@ -1549,7 +1658,7 @@ def evaluate_active_trades_lifecycle(
         for row in active_rows:
             tid = int(row["id"])
             side = str(row["side"]).upper()
-            entry = float(row["entry"])
+            entry = float(row["limit_entry_price"] if row["limit_entry_price"] is not None else row["entry"])
             sl_orig = float(row["sl"])
             active_sl = float(row["active_sl"]) if row["active_sl"] is not None else sl_orig
             tp1_p = float(row["tp1_price"]) if row["tp1_price"] is not None else (float(row["tp"]) if row["tp"] is not None else None)
@@ -1565,9 +1674,104 @@ def evaluate_active_trades_lifecycle(
             ftp_hit = bool(row["final_tp_hit"])
             sl_hit = bool(row["sl_hit"])
             t_status = str(row["trade_status"] or "ACTIVE").upper()
+            fill_status = str(row["fill_status"] or "FILLED").upper()
             reply_msg_id = row["telegram_message_id"]
 
             if side not in ("LONG", "SHORT"):
+                continue
+
+            # 0) Pending Limit Order Lifecycle Check (PENDING_LIMIT -> ACTIVE or CANCELLED_MISSED)
+            if t_status == "PENDING_LIMIT" or fill_status == "PENDING_LIMIT":
+                limit_tapped = (lo <= entry) if side == "LONG" else (hi >= entry)
+                tp1_reached_before_fill = False
+                if tp1_p is not None:
+                    tp1_reached_before_fill = (hi >= tp1_p) if side == "LONG" else (lo <= tp1_p)
+
+                if tp1_reached_before_fill and not limit_tapped:
+                    reason = "TP1 reached before limit entry fill"
+                    conn.execute(
+                        """
+                        UPDATE trades
+                        SET fill_status = 'CANCELLED_MISSED',
+                            trade_status = 'CANCELLED_MISSED',
+                            status = 'CANCELLED_MISSED',
+                            cancelled_at = ?,
+                            cancel_reason = ?
+                        WHERE id = ?
+                        """,
+                        (ts_now, reason, tid),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE user_trades
+                        SET fill_status = 'CANCELLED_MISSED',
+                            trade_status = 'CANCELLED_MISSED',
+                            status = 'CANCELLED_MISSED'
+                        WHERE signal_id = ?
+                        """,
+                        (tid,),
+                    )
+                    events.append({
+                        "event_type": "LIMIT_CANCELLED_MISSED",
+                        "trade_id": tid,
+                        "symbol": sym,
+                        "setup": row["setup"],
+                        "side": side,
+                        "price": tp1_p,
+                        "entry_price": entry,
+                        "sl": sl_orig,
+                        "tp1_rr": tp1_rr,
+                        "win_rate_pct": _overall_win_rate_pct(conn),
+                        "trade_status": "CANCELLED_MISSED",
+                        "fill_status": "CANCELLED_MISSED",
+                        "reason": reason,
+                        "reply_to_message_id": reply_msg_id,
+                    })
+                    continue
+
+                if limit_tapped:
+                    conn.execute(
+                        """
+                        UPDATE trades
+                        SET fill_status = 'FILLED',
+                            trade_status = 'ACTIVE',
+                            status = 'OPEN',
+                            filled_at = ?
+                        WHERE id = ?
+                        """,
+                        (ts_now, tid),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE user_trades
+                        SET fill_status = 'FILLED',
+                            trade_status = 'ACTIVE',
+                            status = 'OPEN'
+                        WHERE signal_id = ?
+                        """,
+                        (tid,),
+                    )
+                    fill_status = "FILLED"
+                    t_status = "ACTIVE"
+                    events.append({
+                        "event_type": "LIMIT_FILLED",
+                        "trade_id": tid,
+                        "symbol": sym,
+                        "setup": row["setup"],
+                        "side": side,
+                        "price": entry,
+                        "entry_price": entry,
+                        "sl": sl_orig,
+                        "tp1_rr": tp1_rr,
+                        "win_rate_pct": _overall_win_rate_pct(conn),
+                        "trade_status": "ACTIVE",
+                        "fill_status": "FILLED",
+                        "reply_to_message_id": reply_msg_id,
+                    })
+                    # Do not evaluate TP/SL on the exact same fill candle unless intrabar order is known
+                    continue
+
+                # Still waiting for price to tap limit_entry_price
                 continue
 
             # 1) Stop-Loss Check First (Conservative Priority)
@@ -1786,12 +1990,13 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
 
     if action == "NEW_TRADE":
         sl_input = payload.sl_price if payload.sl_price is not None else payload.sl
+        entry_input = payload.limit_entry_price if payload.limit_entry_price is not None else payload.entry
         missing = [
             name
             for name, val in [
                 ("setup", payload.setup),
                 ("side", payload.side),
-                ("entry", payload.entry),
+                ("entry/limit_entry_price", entry_input),
                 ("sl/sl_price", sl_input),
                 ("tp", payload.tp),
             ]
@@ -1809,9 +2014,45 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         if side not in ("LONG", "SHORT"):
             raise HTTPException(status_code=400, detail=f"Invalid side '{side}'. Expected LONG or SHORT.")
 
-        entry = float(payload.entry)
+        # Resolve structural Limit Order type, entry mode, and limit entry price
+        raw_order_type = (payload.order_type or "").strip().upper()
+        if not raw_order_type:
+            order_type = "BUY LIMIT" if side == "LONG" else "SELL LIMIT"
+        elif raw_order_type in VALID_ORDER_TYPES:
+            order_type = raw_order_type
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid order_type '{raw_order_type}'. Expected BUY LIMIT, SELL LIMIT, or MARKET.",
+            )
+
+        raw_entry_mode = (payload.entry_mode or "").strip().upper()
+        entry_mode = raw_entry_mode if raw_entry_mode in VALID_ENTRY_MODES else "OB_PROXIMAL"
+
+        entry = float(entry_input)
+        current_price = float(payload.current_price) if payload.current_price is not None else None
+        # Optional server-side refinement if caller passes raw OB bounds without explicit limit_entry_price
+        if payload.limit_entry_price is None and payload.ob_top is not None and payload.ob_bottom is not None:
+            ob_t, ob_b = float(payload.ob_top), float(payload.ob_bottom)
+            if entry_mode == "OB_50_CE":
+                entry = round((ob_t + ob_b) * 0.5, 2)
+            elif payload.nested_fvg_edge is not None and ob_b <= float(payload.nested_fvg_edge) <= ob_t:
+                entry = round(float(payload.nested_fvg_edge), 2)
+            else:
+                entry = round(ob_t if side == "LONG" else ob_b, 2)
+
         sl = float(sl_input)
         tp = float(payload.tp)
+        sl_tight = float(payload.sl_tight) if payload.sl_tight is not None else None
+        sl_safe = float(payload.sl_safe) if payload.sl_safe is not None else None
+        limit_expiry = (payload.limit_expiry or "").strip() or DEFAULT_LIMIT_EXPIRY
+        entry_reason = (payload.entry_reason or "").strip() or (
+            f"15m/10m OB {'50% CE' if entry_mode == 'OB_50_CE' else 'proximal edge'}"
+        )
+
+        # Recalculate sl_distance & risk_pips strictly from limit_entry_price (not close)
+        sl_distance = round(abs(entry - sl), 2)
+        risk_pips = round(sl_distance * XAUUSD_PIP_MULT, 1)
 
         state_info = validate_3state_trade_payload(payload, setup=setup, side=side, entry=entry, sl=sl, tp=tp)
         setup_state = state_info["setup_state"]
@@ -1874,6 +2115,11 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         # Terminal TP stored in legacy `tp` column for compatibility
         effective_tp = float(final_tp_price or tp2_price or tp1_price or tp)
         rr = float(tp1_rr or computed_rr)
+        rr_ratio = round(rr, 2)
+        is_limit_order = order_type in ("BUY LIMIT", "SELL LIMIT")
+        init_status = "PENDING_LIMIT" if is_limit_order else "OPEN"
+        init_trade_status = "PENDING_LIMIT" if is_limit_order else "ACTIVE"
+        init_fill_status = "PENDING_LIMIT" if is_limit_order else "FILLED"
         ts = payload.timestamp.strip() if payload.timestamp else utc_iso_now()
         session_info = classify_ist_session(ts)
 
@@ -1887,16 +2133,20 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                     origin_tf, origin_type, origin_achieved,
                     tp1_price, tp2_price, final_tp_price, tp1_rr, tp2_rr, final_tp_rr,
                     cycle_path, counter_trend_capped,
-                    tp1_hit, tp2_hit, final_tp_hit, sl_hit, active_sl, trade_status
+                    tp1_hit, tp2_hit, final_tp_hit, sl_hit, active_sl, trade_status,
+                    order_type, entry_mode, fill_status, limit_entry_price, limit_expiry,
+                    current_price_at_signal, sl_distance, risk_pips, rr_ratio, sl_tight, sl_safe
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 'ACTIVE')
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    ts, symbol, setup, tier, side, entry, sl, effective_tp, rr,
+                    ts, symbol, setup, tier, side, entry, sl, effective_tp, rr, init_status,
                     setup_state, int(htf_achievement), int(ltf_achievement), cycle_type, sl_anchor,
                     origin_tf, origin_type, int(origin_achieved),
                     tp1_price, tp2_price, final_tp_price, tp1_rr, tp2_rr, final_tp_rr,
-                    cycle_path, int(counter_trend_capped), sl,
+                    cycle_path, int(counter_trend_capped), sl, init_trade_status,
+                    order_type, entry_mode, init_fill_status, entry, limit_expiry,
+                    current_price, sl_distance, risk_pips, rr_ratio, sl_tight, sl_safe,
                 ),
             )
             trade_id = cur.lastrowid
@@ -1913,16 +2163,18 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                         side, entry, sl, tp, rr, status, execution_status, discipline_tag, actual_r, source,
                         setup_state, htf_achievement, ltf_achievement, cycle_type, sl_anchor,
                         origin_tf, origin_achieved, tp1_price, tp2_price, final_tp_price,
-                        tp1_rr, tp2_rr, final_tp_rr, tp1_hit, trade_status
+                        tp1_rr, tp2_rr, final_tp_rr, tp1_hit, trade_status,
+                        order_type, entry_mode, fill_status, limit_entry_price
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'ACTIVE')
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNLOGGED', 'UNAUDITED', NULL, 'LIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         trade_id, u["user_id"], u["user_name"], ts, symbol,
-                        setup, tier, side, entry, sl, effective_tp, rr,
+                        setup, tier, side, entry, sl, effective_tp, rr, init_status,
                         setup_state, int(htf_achievement), int(ltf_achievement), cycle_type, sl_anchor,
                         origin_tf, int(origin_achieved), tp1_price, tp2_price, final_tp_price,
-                        tp1_rr, tp2_rr, final_tp_rr,
+                        tp1_rr, tp2_rr, final_tp_rr, init_trade_status,
+                        order_type, entry_mode, init_fill_status, entry,
                     ),
                 )
 
@@ -1967,6 +2219,16 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             final_tp_rr=final_tp_rr,
             cycle_path=cycle_path,
             counter_trend_capped=counter_trend_capped,
+            order_type=order_type,
+            entry_mode=entry_mode,
+            limit_entry_price=entry,
+            current_price=current_price,
+            sl_distance=sl_distance,
+            risk_pips=risk_pips,
+            limit_expiry=limit_expiry,
+            entry_reason=entry_reason,
+            sl_tight=sl_tight,
+            sl_safe=sl_safe,
         )
 
         if payload.notify:
@@ -1995,6 +2257,14 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 ltf_achievement=ltf_achievement,
                 cycle_type=cycle_type,
                 sl_anchor=sl_anchor,
+                order_type=order_type,
+                entry_mode=entry_mode,
+                limit_entry_price=entry,
+                current_price=current_price,
+                sl_distance=sl_distance,
+                risk_pips=risk_pips,
+                limit_expiry=limit_expiry,
+                entry_reason=entry_reason,
             )
             telegram_sent, telegram_detail, telegram_msg_id = alert_worker.send_webhook_alert(
                 symbol=symbol,
@@ -2030,6 +2300,16 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
                 final_tp_rr=final_tp_rr,
                 cycle_path=cycle_path,
                 counter_trend_capped=counter_trend_capped,
+                order_type=order_type,
+                entry_mode=entry_mode,
+                limit_entry_price=entry,
+                current_price=current_price,
+                sl_distance=sl_distance,
+                risk_pips=risk_pips,
+                limit_expiry=limit_expiry,
+                entry_reason=entry_reason,
+                sl_tight=sl_tight,
+                sl_safe=sl_safe,
             )
             if telegram_msg_id is not None:
                 with get_db() as conn:
@@ -2059,9 +2339,19 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "counter_trend_capped": counter_trend_capped,
             "tier": tier,
             "side": side,
+            "order_type": order_type,
+            "entry_mode": entry_mode,
+            "limit_entry_price": entry,
             "entry": entry,
+            "current_price": current_price,
+            "entry_reason": entry_reason,
+            "limit_expiry": limit_expiry,
             "sl": sl,
             "sl_price": sl,
+            "sl_tight": sl_tight,
+            "sl_safe": sl_safe,
+            "sl_distance": sl_distance,
+            "risk_pips": risk_pips,
             "active_sl": sl,
             "tp": effective_tp,
             "tp1_price": tp1_price,
@@ -2071,8 +2361,10 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
             "tp2_rr": tp2_rr,
             "final_tp_rr": final_tp_rr,
             "rr": rr,
-            "status": "OPEN",
-            "trade_status": "ACTIVE",
+            "rr_ratio": rr_ratio,
+            "status": init_status,
+            "trade_status": init_trade_status,
+            "fill_status": init_fill_status,
             "win_rates": win_rates,
             "news_warning": news_warning,
             "ai_note": ai_note,

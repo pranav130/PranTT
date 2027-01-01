@@ -557,6 +557,10 @@ def format_alert_message(
 ) -> str:
     direction = str(verdict.get("verdict", "WAIT")).upper()
     icon = "🟢" if direction == "LONG" else "🔴"
+    order_type_disp = str(
+        verdict.get("order_type")
+        or ("BUY LIMIT" if direction == "LONG" else ("SELL LIMIT" if direction == "SHORT" else direction))
+    ).upper()
     model_info = smc_json.get("models", {}).get(model, {}) or {}
     ob = model_info.get("active_intermediate_ob") or {}
 
@@ -679,12 +683,12 @@ def format_alert_message(
     )
 
     return (
-        f"{icon} <b>{html.escape(direction)} | {html.escape(symbol)} ({html.escape(model)})</b>\n"
+        f"{icon} <b>{html.escape(order_type_disp)} | {html.escape(symbol)} ({html.escape(model)})</b>\n"
         f"<b>Confidence:</b> {html.escape(str(conf))}% | <b>R:R:</b> {html.escape(rr_str)}\n\n"
         f"<b>Execution Levels</b>\n"
-        f"• <b>Entry:</b> <code>{verdict.get('entry_price')}</code>\n"
-        f"• <b>Stop-Loss:</b> <code>{verdict.get('stop_loss')}</code>{sl_suffix}\n"
-        f"• <b>Target:</b> <code>{verdict.get('target_price')}</code> ({html.escape(target_label)})\n\n"
+        f"• <b>Limit Entry:</b> <code>{verdict.get('entry_price')}</code>\n"
+        f"• <b>Minimum Stop Loss:</b> <code>{verdict.get('stop_loss')}</code>{sl_suffix}\n"
+        f"• <b>Take Profit:</b> <code>{verdict.get('target_price')}</code> ({html.escape(target_label)})\n\n"
         f"<b>Setup Context</b>\n"
         f"• <b>Bias &amp; POI:</b> {html.escape(bias_poi)}\n"
         f"• <b>LTF Trigger:</b> {html.escape(ltf_trigger_str)}\n"
@@ -1056,8 +1060,14 @@ SETUP_STATE_LABELS = {
 }
 
 SL_ANCHOR_LABELS = {
+    "10M_OB": "10m OB",
     "15M_OB": "15m OB",
     "1H_OB": "1H OB",
+}
+
+ENTRY_MODE_LABELS = {
+    "OB_PROXIMAL": "OB Proximal Edge",
+    "OB_50_CE": "OB 50% CE",
 }
 
 
@@ -1092,12 +1102,23 @@ def format_webhook_alert_message(
     final_tp_rr: Optional[float] = None,
     cycle_path: Optional[str] = None,
     counter_trend_capped: bool = False,
+    order_type: Optional[str] = None,
+    entry_mode: Optional[str] = None,
+    limit_entry_price: Optional[float] = None,
+    current_price: Optional[float] = None,
+    sl_distance: Optional[float] = None,
+    risk_pips: Optional[float] = None,
+    limit_expiry: Optional[str] = None,
+    entry_reason: Optional[str] = None,
+    sl_tight: Optional[float] = None,
+    sl_safe: Optional[float] = None,
 ) -> str:
-    """Build the clean, scannable HTML Telegram alert message for TradingView webhooks."""
+    """Build the clean, scannable HTML Telegram alert message for TradingView Limit Order webhooks."""
     direction = side.upper().strip()
     state_key = (setup_state or "").strip().upper()
     is_pyramid = state_key == "STATE_C_PYRAMID" or (setup_type or "").strip().upper() == "CONTINUATION_PYRAMID"
     icon = "🟢" if direction == "LONG" else "🔴"
+    order_type_str = (order_type or ("BUY LIMIT" if direction == "LONG" else "SELL LIMIT")).strip().upper()
     header_prefix = "CONTINUATION / LOT-ADD — " if is_pyramid else ""
     model_label = setup or tier or "WEBHOOK"
 
@@ -1107,6 +1128,22 @@ def format_webhook_alert_message(
     anchor_key = (sl_anchor or "15M_OB").strip().upper()
     anchor_label = SL_ANCHOR_LABELS.get(anchor_key, anchor_key)
     cycle_label = (cycle_type or "NONE").strip() or "NONE"
+
+    # Limit Entry Price, Entry Mode, and distance from current market price
+    eff_limit = float(limit_entry_price if limit_entry_price is not None else entry)
+    mode_key = (entry_mode or "OB_PROXIMAL").strip().upper()
+    mode_label = ENTRY_MODE_LABELS.get(mode_key, mode_key)
+    dist_note = ""
+    if current_price is not None:
+        diff = float(current_price) - eff_limit
+        abs_diff = abs(diff)
+        abs_pips = abs_diff * 10.0
+        rel_word = "below market" if diff > 0 else ("above market" if diff < 0 else "at market")
+        dist_note = f" | {abs_diff:.2f} pts ({abs_pips:.1f} pips) {rel_word}"
+
+    # Minimum Stop-Loss distance
+    eff_sl_dist = float(sl_distance) if sl_distance is not None else round(abs(eff_limit - float(sl)), 2)
+    eff_risk_pips = float(risk_pips) if risk_pips is not None else round(eff_sl_dist * 10.0, 1)
 
     # Origin strength & achievement context
     o_tf = (origin_tf or "1H").strip().upper()
@@ -1124,7 +1161,7 @@ def format_webhook_alert_message(
         eff_tp1_rr = float(tp1_rr) if tp1_rr is not None else float(rr)
         is_single = tp2_price is None and final_tp_price is None
         if is_single:
-            tp_lines.append(f"• <b>TP1:</b> <code>{tp1_price}</code> ({eff_tp1_rr:.2f}R | Close 100%)")
+            tp_lines.append(f"• <b>Take Profit (TP1):</b> <code>{tp1_price}</code> ({eff_tp1_rr:.2f}R | Close 100%)")
         else:
             tp_lines.append(f"• <b>TP1:</b> <code>{tp1_price}</code> ({eff_tp1_rr:.2f}R | Close 55% + Move SL to BE)")
             if tp2_price is not None:
@@ -1135,7 +1172,7 @@ def format_webhook_alert_message(
                 runner_pct = 15 if tp2_price is not None else 45
                 tp_lines.append(f"• <b>Final TP:</b> <code>{final_tp_price}</code> ({eff_ftp_rr:.2f}R | {runner_pct}% Runner)")
     else:
-        tp_lines.append(f"• <b>Target:</b> <code>{tp}</code> ({rr:.2f}R | {html.escape(cycle_label)})")
+        tp_lines.append(f"• <b>Take Profit:</b> <code>{tp}</code> ({rr:.2f}R | {html.escape(cycle_label)})")
 
     # Setup Context — concise single-line summaries
     bias_poi = _shorten_one_line(f"{setup} [{tier}]" if tier else setup, max_len=45)
@@ -1145,6 +1182,18 @@ def format_webhook_alert_message(
         else ("Pyramid add-on" if is_pyramid else "Direct OB tap")
     )
 
+    # Entry Logic & Pending Order Expiry / Invalidation
+    expiry_txt = (limit_expiry or "").strip() or "Valid until opposing liquidity/POI hit or session end"
+    entry_logic_txt = (entry_reason or "").strip() or f"{anchor_label} {mode_label}"
+    inval_op = "<" if direction == "LONG" else ">"
+    anchor_tf = re.split(r"[\s_]+", anchor_label)[0] if anchor_label else ("15m" if anchor_key == "15M_OB" else "1H")
+    inval_note = f"{anchor_tf} close {inval_op} {sl}"
+
+    # Optional State B Tight vs Safe SL comparison note
+    sl_alt_note = ""
+    if sl_tight is not None and sl_safe is not None and abs(float(sl_tight) - float(sl_safe)) > 0.01:
+        sl_alt_note = f" | Tight 15m: {float(sl_tight):.2f} / Safe 1H: {float(sl_safe):.2f}"
+
     # 1-line explainer (strictly under 18 words, never truncated with ...)
     if ai_note and str(ai_note).strip():
         why_line = _limit_words(ai_note, max_words=17)
@@ -1153,11 +1202,11 @@ def format_webhook_alert_message(
         htf_desc = "proven" if htf_achievement is True else "active"
         ltf_desc = "1H MSS" if state_key == "STATE_B_NO_ACH_MSS" else ("LTF achievement" if ltf_achievement is True else "LTF trigger")
         if is_pyramid:
-            raw_why = f"State C pyramid add-on in {cycle_desc} from {htf_desc} {anchor_label} with {ltf_desc}."
+            raw_why = f"State C {order_type_str} in {cycle_desc} from {htf_desc} {anchor_label} with {ltf_desc}."
         elif state_key == "STATE_B_NO_ACH_MSS":
-            raw_why = f"State B {cycle_desc} from {htf_desc} {anchor_label} after 1H MSS confirmation."
+            raw_why = f"State B {order_type_str} in {cycle_desc} from {anchor_label} after 1H MSS."
         else:
-            raw_why = f"State A direct {cycle_desc} from {htf_desc} {anchor_label} after {ltf_desc}."
+            raw_why = f"State A {order_type_str} at {mode_label} from {htf_desc} {anchor_label}."
         why_line = _limit_words(raw_why, max_words=17)
 
     # Conditional News Warning (only if high-impact event active within ±30m)
@@ -1177,18 +1226,17 @@ def format_webhook_alert_message(
     alert_hhmm = format_ist_hhmm()
     footer = f"🕒 {alert_hhmm} IST"
 
-    # Stop-Loss invalidation (non-truncated, matches scanner format)
-    inval_op = "<" if direction == "LONG" else ">"
-    anchor_tf = re.split(r"[\s_]+", anchor_label)[0] if anchor_label else ("15m" if anchor_key == "15M_OB" else "1H")
-    inval_note = f"{anchor_tf} close {inval_op} {sl}"
-
     return (
-        f"{icon} <b>{header_prefix}{html.escape(direction)} | {html.escape(symbol)} ({html.escape(model_label)})</b>\n"
-        f"<b>State:</b> {html.escape(state_label)} | <b>R:R:</b> {rr:.2f}\n\n"
+        f"{icon} <b>{header_prefix}{html.escape(order_type_str)} | {html.escape(symbol)} ({html.escape(model_label)})</b>\n"
+        f"<b>State:</b> {html.escape(state_label)} | <b>R:R (Limit):</b> {rr:.2f}:1\n\n"
         f"<b>Execution Levels</b>\n"
-        f"• <b>Entry:</b> <code>{entry}</code>\n"
-        f"• <b>Stop-Loss:</b> <code>{sl}</code> (Anchor: {html.escape(anchor_label)} | {html.escape(inval_note)})\n"
+        f"• <b>Action / Order Type:</b> {icon} <b>{html.escape(order_type_str)}</b> (Pending Limit)\n"
+        f"• <b>Limit Entry Price:</b> <code>{eff_limit:.2f}</code> ({html.escape(mode_label)}{html.escape(dist_note)})\n"
+        f"• <b>Minimum Stop Loss:</b> <code>{float(sl):.2f}</code> (Risk: {eff_sl_dist:.2f} pts / {eff_risk_pips:.1f} pips | Anchor: {html.escape(anchor_label)}{html.escape(sl_alt_note)})\n"
         + "\n".join(tp_lines) + "\n\n"
+        f"<b>Entry Logic &amp; Invalidation</b>\n"
+        f"• <b>Trigger OB/FVG:</b> {html.escape(entry_logic_txt)}\n"
+        f"• <b>Cancel Pending If:</b> {html.escape(expiry_txt)} | Invalidation: {html.escape(inval_note)}\n\n"
         f"<b>Setup Context</b>\n"
         f"• <b>Origin:</b> {html.escape(origin_line)}\n"
         f"• <b>Bias &amp; POI:</b> {html.escape(bias_poi)} (HTF Ach: {htf_ach_txt})\n"
@@ -1234,6 +1282,16 @@ def send_webhook_alert(
     final_tp_rr: Optional[float] = None,
     cycle_path: Optional[str] = None,
     counter_trend_capped: bool = False,
+    order_type: Optional[str] = None,
+    entry_mode: Optional[str] = None,
+    limit_entry_price: Optional[float] = None,
+    current_price: Optional[float] = None,
+    sl_distance: Optional[float] = None,
+    risk_pips: Optional[float] = None,
+    limit_expiry: Optional[str] = None,
+    entry_reason: Optional[str] = None,
+    sl_tight: Optional[float] = None,
+    sl_safe: Optional[float] = None,
 ) -> Tuple[bool, str, Optional[int]]:
     """
     Send a formatted Telegram alert for a TradingView webhook trade setup.
@@ -1270,6 +1328,16 @@ def send_webhook_alert(
         final_tp_rr=final_tp_rr,
         cycle_path=cycle_path,
         counter_trend_capped=counter_trend_capped,
+        order_type=order_type,
+        entry_mode=entry_mode,
+        limit_entry_price=limit_entry_price,
+        current_price=current_price,
+        sl_distance=sl_distance,
+        risk_pips=risk_pips,
+        limit_expiry=limit_expiry,
+        entry_reason=entry_reason,
+        sl_tight=sl_tight,
+        sl_safe=sl_safe,
     )
 
     state_key = (setup_state or "").strip().upper()
@@ -1346,6 +1414,16 @@ def format_lifecycle_alert_message(
     p_str = f"{float(price):.2f}"
     e_str = f"{float(entry_price):.2f}"
 
+    if ev == "LIMIT_FILLED":
+        return (
+            f"✅ LIMIT FILLED (NOW ACTIVE) | {sym} {direction} | "
+            f"Filled at {e_str} | Monitoring SL/TP lifecycle"
+        )
+    if ev == "LIMIT_CANCELLED_MISSED":
+        return (
+            f"⏭️ LIMIT CANCELLED (MISSED) | {sym} {direction} | "
+            f"Target ({p_str}) hit before limit entry ({e_str}) filled — excluded from win rate"
+        )
     if ev == "TP1_HIT":
         rr_s = f"{float(tp1_rr or 0.0):.2f}"
         return (

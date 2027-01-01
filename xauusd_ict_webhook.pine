@@ -6,7 +6,13 @@ indicator("XAUUSD ICT/SMC Webhook Engine", overlay=true, max_boxes_count=50, max
 // ============================================================================
 dailyBiasInput  = input.string("Auto", "Daily Bias", options=["Auto", "Bullish", "Bearish", "None"], group="HTF Bias")
 weeklyBiasInput = input.string("Auto", "Weekly Bias", options=["Auto", "Bullish", "Bearish", "None"], group="HTF Bias")
-slBuffer        = input.float(0.50, "SL Buffer (points/pips)", minval=0.0, step=0.1, group="Risk Management")
+slBuffer        = input.float(0.50, "SL Buffer (points/spread)", minval=0.0, step=0.1, group="Risk Management")
+slAtrMult       = input.float(0.10, "SL ATR Buffer Mult", minval=0.0, step=0.05, group="Risk Management")
+entryModeInput  = input.string("Auto (CE if Wide)", "Limit Entry Mode", options=["Auto (CE if Wide)", "OB Proximal", "OB 50% CE"], group="Risk Management")
+wideObAtrMult   = input.float(1.2, "Wide OB ATR Mult (50% CE)", minval=0.3, step=0.1, group="Risk Management")
+stateBSlMode    = input.string("Auto (>=3R)", "State B SL Mode", options=["Auto (>=3R)", "Tight (15m OB)", "Safe (1H OB)"], group="Risk Management")
+pipMultiplier   = input.float(10.0, "Points-to-Pips Mult (XAUUSD=10)", minval=1.0, step=1.0, group="Risk Management")
+limitExpiryTxt  = input.string("Valid until opposing liquidity/POI hit or session end", "Limit Order Expiry", group="Risk Management")
 minRR           = input.float(3.0, "Minimum R:R", minval=3.0, step=0.5, group="Risk Management")
 atrMult1        = input.float(1.2, "1-Candle Disp ATR Mult", minval=0.5, step=0.1, group="SMC Detection")
 atrMult2        = input.float(1.6, "2-Candle Disp ATR Mult", minval=0.8, step=0.1, group="SMC Detection")
@@ -682,21 +688,84 @@ f_opposing_pois_json(string sideStr, float entryP) =>
             acc := f_json_append(acc, '{"tf":"1W","type":"OB","label":"1W Bullish OB","open":' + str.tostring(rWBullT, "#.##") + '}')
     "[" + acc + "]"
 
-// Helper: Build JSON payload for NEW_TRADE with Origin TF/Type/Achievement & Opposing Liquidity/POIs
-f_trade_json(string setupName, string setupType, string setupState, string tierName, string sideStr, float entryP, float slP, float tpP, float rrVal, bool htfAch, bool ltfAch, string cycleType, string slAnchor, bool mss1hConf, string originTf, string originType, bool originAch) =>
-    string oppLiqJson  = f_opposing_liq_json(sideStr, entryP)
-    string oppPoisJson = f_opposing_pois_json(sideStr, entryP)
-    '{"action":"NEW_TRADE","symbol":"' + syminfo.ticker + '","setup":"' + setupName + '","setup_type":"' + setupType + '","setup_state":"' + setupState + '","tier":"' + tierName + '","side":"' + sideStr + '","entry":' + str.tostring(entryP, "#.##") + ',"sl":' + str.tostring(slP, "#.##") + ',"sl_price":' + str.tostring(slP, "#.##") + ',"tp":' + str.tostring(tpP, "#.##") + ',"rr":' + str.tostring(rrVal, "#.##") + ',"htf_achievement":' + (htfAch ? "true" : "false") + ',"ltf_achievement":' + (ltfAch ? "true" : "false") + ',"cycle_type":"' + cycleType + '","sl_anchor":"' + slAnchor + '","mss_1h_confirmed":' + (mss1hConf ? "true" : "false") + ',"origin_tf":"' + originTf + '","origin_type":"' + originType + '","origin_achieved":' + (originAch ? "true" : "false") + ',"daily_bias":"' + dailyBias + '","weekly_bias":"' + weeklyBias + '","opposing_liquidity":' + oppLiqJson + ',"opposing_pois":' + oppPoisJson + '}'
+// Track latest unmitigated 15m FVG bounds for nested OB+FVG refinement
+var float last15BullFvgTop = na
+var float last15BullFvgBot = na
+var float last15BearFvgTop = na
+var float last15BearFvgBot = na
+if low > high[2]
+    last15BullFvgTop := low
+    last15BullFvgBot := high[2]
+if high < low[2]
+    last15BearFvgTop := low[2]
+    last15BearFvgBot := high
+if not na(last15BullFvgBot) and close < last15BullFvgBot
+    last15BullFvgTop := na
+    last15BullFvgBot := na
+if not na(last15BearFvgTop) and close > last15BearFvgTop
+    last15BearFvgTop := na
+    last15BearFvgBot := na
+
+// Helper: Calculate logical Limit Order price (OB proximal / nested FVG or 50% CE)
+f_calc_limit_entry(bool isBull, float obTop, float obBot, float fvgTop, float fvgBot, float atrVal, string tfLabel) =>
+    float obRange = math.abs(obTop - obBot)
+    float obCe    = (obTop + obBot) * 0.5
+    bool  isWide  = not na(atrVal) and atrVal > 0 and obRange > (atrVal * wideObAtrMult)
+    bool  useCe   = entryModeInput == "OB 50% CE" or (entryModeInput == "Auto (CE if Wide)" and isWide)
+    bool  hasNestedFvg = false
+    float nestedEdge = na
+    if isBull
+        if not na(fvgTop) and not na(fvgBot) and fvgTop <= obTop and fvgBot >= obBot
+            hasNestedFvg := true
+            nestedEdge   := fvgTop
+    else
+        if not na(fvgTop) and not na(fvgBot) and fvgBot >= obBot and fvgTop <= obTop
+            hasNestedFvg := true
+            nestedEdge   := fvgBot
+
+    float  limitP = na
+    string eMode  = "OB_PROXIMAL"
+    string eWhy   = ""
+    if useCe
+        limitP := obCe
+        eMode  := "OB_50_CE"
+        eWhy   := tfLabel + " OB 50% CE (wide OB range " + str.tostring(obRange, "#.##") + " pts)"
+    else if hasNestedFvg and not na(nestedEdge)
+        limitP := nestedEdge
+        eMode  := "OB_PROXIMAL"
+        eWhy   := tfLabel + " OB nested FVG proximal edge"
+    else
+        limitP := isBull ? obTop : obBot
+        eMode  := "OB_PROXIMAL"
+        eWhy   := tfLabel + " OB proximal edge"
+    [limitP, eMode, eWhy]
+
+// Helper: Build JSON payload for NEW_TRADE with Limit Order Entry, Tightened SL & Opposing Liquidity/POIs
+f_trade_json(string setupName, string setupType, string setupState, string tierName, string sideStr, string orderType, string entryMode, float limitEntryP, float curCloseP, float slP, float slTightP, float slSafeP, float riskDist, float riskPips, float tpP, float rrVal, string entryReason, bool htfAch, bool ltfAch, string cycleType, string slAnchor, bool mss1hConf, string originTf, string originType, bool originAch) =>
+    string oppLiqJson  = f_opposing_liq_json(sideStr, limitEntryP)
+    string oppPoisJson = f_opposing_pois_json(sideStr, limitEntryP)
+    string slTightStr  = not na(slTightP) ? str.tostring(slTightP, "#.##") : "null"
+    string slSafeStr   = not na(slSafeP)  ? str.tostring(slSafeP, "#.##")  : "null"
+    '{"action":"NEW_TRADE","symbol":"' + syminfo.ticker + '","setup":"' + setupName + '","setup_type":"' + setupType + '","setup_state":"' + setupState + '","tier":"' + tierName + '","side":"' + sideStr + '","order_type":"' + orderType + '","entry_mode":"' + entryMode + '","limit_entry_price":' + str.tostring(limitEntryP, "#.##") + ',"entry":' + str.tostring(limitEntryP, "#.##") + ',"current_price":' + str.tostring(curCloseP, "#.##") + ',"sl":' + str.tostring(slP, "#.##") + ',"sl_price":' + str.tostring(slP, "#.##") + ',"sl_tight":' + slTightStr + ',"sl_safe":' + slSafeStr + ',"sl_distance":' + str.tostring(riskDist, "#.##") + ',"risk_pips":' + str.tostring(riskPips, "#.#") + ',"tp":' + str.tostring(tpP, "#.##") + ',"rr":' + str.tostring(rrVal, "#.##") + ',"rr_ratio":' + str.tostring(rrVal, "#.##") + ',"limit_expiry":"' + limitExpiryTxt + '","entry_reason":"' + entryReason + '","htf_achievement":' + (htfAch ? "true" : "false") + ',"ltf_achievement":' + (ltfAch ? "true" : "false") + ',"cycle_type":"' + cycleType + '","sl_anchor":"' + slAnchor + '","mss_1h_confirmed":' + (mss1hConf ? "true" : "false") + ',"origin_tf":"' + originTf + '","origin_type":"' + originType + '","origin_achieved":' + (originAch ? "true" : "false") + ',"daily_bias":"' + dailyBias + '","weekly_bias":"' + weeklyBias + '","opposing_liquidity":' + oppLiqJson + ',"opposing_pois":' + oppPoisJson + '}'
 
 // ============================================================================
 // Evaluate 3-State Execution Machine on Confirmed 15m Bar Close
 // ============================================================================
+float  effSlBuffer     = math.max(slBuffer, atr15 * slAtrMult)
 string firedSetup      = ""
 string firedSetupType  = ""
 string firedState      = ""
 string firedTier       = ""
 string firedSide       = ""
+string firedOrderType  = ""
+string firedEntryMode  = "OB_PROXIMAL"
+string firedEntryWhy   = ""
+float  firedEntry      = na
 float  firedSL         = na
+float  firedSlTight    = na
+float  firedSlSafe     = na
+float  firedRiskDist   = na
+float  firedRiskPips   = na
 float  firedTP         = na
 float  firedRR         = na
 bool   firedHtfAch     = false
@@ -738,35 +807,49 @@ if barstate.isconfirmed and dailyBias != "None"
             bool htfAchNow = htfDailyAch or ob1hHasAch
             bool tap15Now = has15 and low <= ob15T and high >= ob15B
 
-            string candSetup = ""
-            string candType  = "INITIAL_REVERSAL"
-            string candState = ""
-            string candTier  = ""
+            string candSetup  = ""
+            string candType   = "INITIAL_REVERSAL"
+            string candState  = ""
+            string candTier   = ""
             string candAnchor = "15M_OB"
-            float  candSL    = na
+            float  candSL     = na
+            float  candSlTight = na
+            float  candSlSafe  = na
 
-            // STATE A: HTF Achievement == true -> Direct refinement 1H OB -> 15m OB Direct Entry
+            // Compute logical limit entry price from refined 15m OB (+ nested FVG if present)
+            float fvgT_d = isDailyBull ? last15BullFvgTop : last15BearFvgTop
+            float fvgB_d = isDailyBull ? last15BullFvgBot : last15BearFvgBot
+            [limitEntryD, entryModeD, entryWhyD] = f_calc_limit_entry(isDailyBull, ob15T, ob15B, fvgT_d, fvgB_d, atr15, "15m")
+
+            // STATE A: HTF Achievement == true -> Direct refinement 1H OB -> 15m OB Limit Entry
             if htfAchNow and (tapNow or wasTapped) and tap15Now
-                candSetup  := "Daily_1H_OB_15m_DE_StateA"
-                candState  := "STATE_A_HTF_ACH"
-                candTier   := "A+"
-                candAnchor := "15M_OB"
-                candSL     := isDailyBull ? (ob15B - slBuffer) : (ob15T + slBuffer)
+                candSetup   := "Daily_1H_OB_15m_DE_StateA"
+                candState   := "STATE_A_HTF_ACH"
+                candTier    := "A+"
+                candAnchor  := "15M_OB"
+                candSlTight := isDailyBull ? (ob15B - effSlBuffer) : (ob15T + effSlBuffer)
+                candSL      := candSlTight
             // STATE B: HTF Achievement == false -> Block initial tap; require 1H Displacement/MSS first
-            // Arm 15m OB Direct Entry with SL strictly beyond 1H OB extreme (+ buffer)
+            // Compute BOTH Tight (15m OB) and Safe (1H OB) SL and pick the one achieving >= minRR cleanly
             else if (not htfAchNow) and wasTapped and h1MssConf and tap15Now
-                candSetup  := "Daily_1H_OB_1H_MSS_15m_DE_StateB"
-                candState  := "STATE_B_NO_ACH_MSS"
-                candTier   := "A+"
-                candAnchor := "1H_OB"
-                candSL     := isDailyBull ? (ob1hB - slBuffer) : (ob1hT + slBuffer)
+                candSetup   := "Daily_1H_OB_1H_MSS_15m_DE_StateB"
+                candState   := "STATE_B_NO_ACH_MSS"
+                candTier    := "A+"
+                candSlTight := isDailyBull ? (ob15B - effSlBuffer) : (ob15T + effSlBuffer)
+                candSlSafe  := isDailyBull ? (ob1hB - effSlBuffer) : (ob1hT + effSlBuffer)
+                float safeRisk = math.abs(limitEntryD - candSlSafe)
+                float safeTp   = (safeRisk > 0 and (dSide == "LONG" ? candSlSafe < limitEntryD : candSlSafe > limitEntryD)) ? f_calc_tp(dSide, limitEntryD, candSlSafe, minRR) : na
+                float safeRr   = (safeRisk > 0 and not na(safeTp)) ? (math.abs(safeTp - limitEntryD) / safeRisk) : 0.0
+                bool  useSafe  = stateBSlMode == "Safe (1H OB)" or (stateBSlMode == "Auto (>=3R)" and safeRr >= minRR)
+                candAnchor  := useSafe ? "1H_OB" : "15M_OB"
+                candSL      := useSafe ? candSlSafe : candSlTight
 
             if candSetup != ""
-                float entryP  = close
-                float risk    = math.abs(entryP - candSL)
-                bool  slValid = dSide == "LONG" ? (candSL < entryP) : (candSL > entryP)
-                float tpPrice = slValid ? f_calc_tp(dSide, entryP, candSL, minRR) : na
-                float rrVal   = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
+                float entryP   = limitEntryD
+                float risk     = math.abs(entryP - candSL)
+                bool  slValid  = dSide == "LONG" ? (candSL < entryP) : (candSL > entryP)
+                float tpPrice  = slValid ? f_calc_tp(dSide, entryP, candSL, minRR) : na
+                float rrVal    = (slValid and risk > 0 and not na(tpPrice)) ? (math.abs(tpPrice - entryP) / risk) : 0.0
 
                 if slValid and rrVal >= minRR
                     firedSetup      := candSetup
@@ -774,7 +857,15 @@ if barstate.isconfirmed and dailyBias != "None"
                     firedState      := candState
                     firedTier       := candTier
                     firedSide       := dSide
+                    firedOrderType  := dSide == "LONG" ? "BUY LIMIT" : "SELL LIMIT"
+                    firedEntryMode  := entryModeD
+                    firedEntryWhy   := entryWhyD
+                    firedEntry      := entryP
                     firedSL         := candSL
+                    firedSlTight    := candSlTight
+                    firedSlSafe     := candSlSafe
+                    firedRiskDist   := risk
+                    firedRiskPips   := risk * pipMultiplier
                     firedTP         := tpPrice
                     firedRR         := rrVal
                     firedHtfAch     := htfAchNow
@@ -815,10 +906,26 @@ if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
 
             if array.get(wTapped, i) and ((htfAchW and tap15W) or ((not htfAchW) and w1hMssConf))
                 bool use1hAnchor = not htfAchW
-                // For State B, anchor SL strictly beyond the latest opposing/aligned 1H OB extreme (+ buffer)
+                // Compute refined limit entry from 15m OB (if available) else 1H/4H OB
+                float refObT = has15W ? ob15TW : ob4hT
+                float refObB = has15W ? ob15BW : ob4hB
+                string refTf = has15W ? "15m" : "4H"
+                float fvgT_w = isWeeklyBull ? last15BullFvgTop : last15BearFvgTop
+                float fvgB_w = isWeeklyBull ? last15BullFvgBot : last15BearFvgBot
+                [limitEntryW, entryModeW, entryWhyW] = f_calc_limit_entry(isWeeklyBull, refObT, refObB, fvgT_w, fvgB_w, atr15, refTf)
                 float h1Ext = isWeeklyBull ? (array.size(ob1hBullBots) > 0 ? array.get(ob1hBullBots, array.size(ob1hBullBots) - 1) : ob4hB) : (array.size(ob1hBearTops) > 0 ? array.get(ob1hBearTops, array.size(ob1hBearTops) - 1) : ob4hT)
-                float slPrice = use1hAnchor ? (isWeeklyBull ? (h1Ext - slBuffer) : (h1Ext + slBuffer)) : (isWeeklyBull ? (ob15BW - slBuffer) : (ob15TW + slBuffer))
-                float entryP  = close
+                float slTightW = isWeeklyBull ? (refObB - effSlBuffer) : (refObT + effSlBuffer)
+                float slSafeW  = isWeeklyBull ? (h1Ext - effSlBuffer) : (h1Ext + effSlBuffer)
+                float slPrice  = slTightW
+                string chosenAnchorW = "15M_OB"
+                if use1hAnchor
+                    float safeRiskW = math.abs(limitEntryW - slSafeW)
+                    float safeTpW   = (safeRiskW > 0 and (wSide == "LONG" ? slSafeW < limitEntryW : slSafeW > limitEntryW)) ? f_calc_tp(wSide, limitEntryW, slSafeW, minRR) : na
+                    float safeRrW   = (safeRiskW > 0 and not na(safeTpW)) ? (math.abs(safeTpW - limitEntryW) / safeRiskW) : 0.0
+                    bool  useSafeW  = stateBSlMode == "Safe (1H OB)" or (stateBSlMode == "Auto (>=3R)" and safeRrW >= minRR)
+                    chosenAnchorW := useSafeW ? "1H_OB" : "15M_OB"
+                    slPrice       := useSafeW ? slSafeW : slTightW
+                float entryP  = limitEntryW
                 float risk    = math.abs(entryP - slPrice)
                 bool  slValid = wSide == "LONG" ? (slPrice < entryP) : (slPrice > entryP)
                 float tpPrice = slValid ? f_calc_tp(wSide, entryP, slPrice, minRR) : na
@@ -830,13 +937,21 @@ if barstate.isconfirmed and firedSetup == "" and weeklyBias != "None"
                     firedState      := use1hAnchor ? "STATE_B_NO_ACH_MSS" : "STATE_A_HTF_ACH"
                     firedTier       := "A+"
                     firedSide       := wSide
+                    firedOrderType  := wSide == "LONG" ? "BUY LIMIT" : "SELL LIMIT"
+                    firedEntryMode  := entryModeW
+                    firedEntryWhy   := entryWhyW
+                    firedEntry      := entryP
                     firedSL         := slPrice
+                    firedSlTight    := slTightW
+                    firedSlSafe     := use1hAnchor ? slSafeW : na
+                    firedRiskDist   := risk
+                    firedRiskPips   := risk * pipMultiplier
                     firedTP         := tpPrice
                     firedRR         := rrVal
                     firedHtfAch     := htfAchW
                     firedLtfAch     := ltfAchW
                     firedCycleType  := activeCycleType != "NONE" ? activeCycleType : "OB_TO_OB"
-                    firedSlAnchor   := use1hAnchor ? "1H_OB" : "15M_OB"
+                    firedSlAnchor   := chosenAnchorW
                     firedMss1h      := w1hMssConf
                     bool wObAch     = isWeeklyBull ? rWBullAch : rWBearAch
                     firedOriginTf   := (activeCycleType == "LIQ_TO_LIQ" or wObAch) ? "1W" : "4H"
@@ -854,8 +969,11 @@ if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and c
     bool expanding = not na(cycleAnchorExt) and (isPyrBull ? (close > cycleAnchorExt and low > cycleAnchorExt) : (close < cycleAnchorExt and high < cycleAnchorExt))
     // Check 15m OB pool first, then 10m OB with local achievement
     bool tap10 = isPyrBull ? (not na(r10BullT) and r10BullAch and low <= r10BullT and high >= r10BullB) : (not na(r10BearT) and r10BearAch and high >= r10BearB and low <= r10BearT)
-    float pSlBase = na
-    bool  pFound  = false
+    float  pObTop  = na
+    float  pObBot  = na
+    string pObTf   = "15m"
+    float  pSlBase = na
+    bool   pFound  = false
 
     if isPyrBull
         int sz = array.size(ob15BullTimes)
@@ -866,7 +984,10 @@ if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and c
                     float b = array.get(ob15BullBots, i)
                     if low <= t and high >= b
                         pFound  := true
-                        pSlBase := b - slBuffer
+                        pObTop  := t
+                        pObBot  := b
+                        pObTf   := "15m"
+                        pSlBase := b - effSlBuffer
                         array.set(ob15BullFired, i, true)
                         break
     else
@@ -878,16 +999,25 @@ if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and c
                     float b = array.get(ob15BearBots, i)
                     if high >= b and low <= t
                         pFound  := true
-                        pSlBase := t + slBuffer
+                        pObTop  := t
+                        pObBot  := b
+                        pObTf   := "15m"
+                        pSlBase := t + effSlBuffer
                         array.set(ob15BearFired, i, true)
                         break
 
     if (not pFound) and tap10
         pFound  := true
-        pSlBase := isPyrBull ? (r10BullB - slBuffer) : (r10BearT + slBuffer)
+        pObTop  := isPyrBull ? r10BullT : r10BearT
+        pObBot  := isPyrBull ? r10BullB : r10BearB
+        pObTf   := "10m"
+        pSlBase := isPyrBull ? (r10BullB - effSlBuffer) : (r10BearT + effSlBuffer)
 
-    if expanding and pFound and not na(pSlBase)
-        float entryP  = close
+    if expanding and pFound and not na(pSlBase) and not na(pObTop) and not na(pObBot)
+        float fvgT_p = isPyrBull ? last15BullFvgTop : last15BearFvgTop
+        float fvgB_p = isPyrBull ? last15BullFvgBot : last15BearFvgBot
+        [limitEntryP, entryModeP, entryWhyP] = f_calc_limit_entry(isPyrBull, pObTop, pObBot, fvgT_p, fvgB_p, atr15, pObTf)
+        float entryP  = limitEntryP
         float risk    = math.abs(entryP - pSlBase)
         bool  slValid = pSide == "LONG" ? (pSlBase < entryP) : (pSlBase > entryP)
         float tpPrice = slValid ? f_calc_tp(pSide, entryP, pSlBase, minRR) : na
@@ -899,13 +1029,21 @@ if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and c
             firedState      := "STATE_C_PYRAMID"
             firedTier       := "A+"
             firedSide       := pSide
+            firedOrderType  := pSide == "LONG" ? "BUY LIMIT" : "SELL LIMIT"
+            firedEntryMode  := entryModeP
+            firedEntryWhy   := entryWhyP
+            firedEntry      := entryP
             firedSL         := pSlBase
+            firedSlTight    := pSlBase
+            firedSlSafe     := na
+            firedRiskDist   := risk
+            firedRiskPips   := risk * pipMultiplier
             firedTP         := tpPrice
             firedRR         := rrVal
             firedHtfAch     := isPyrBull ? rDBullAch : rDBearAch
             firedLtfAch     := true
             firedCycleType  := activeCycleType
-            firedSlAnchor   := "15M_OB"
+            firedSlAnchor   := pObTf == "10m" ? "10M_OB" : "15M_OB"
             firedMss1h      := isPyrBull ? bull1hMssAfterTap : bear1hMssAfterTap
             bool pIsSweep   = activeCycleType == "DH_DL_SWEEP" or activeCycleType == "LIQ_TO_LIQ"
             firedOriginTf   := activeCycleType == "LIQ_TO_LIQ" ? "1W" : (activeCycleType == "DH_DL_SWEEP" ? "1D" : "1H")
@@ -916,12 +1054,12 @@ if barstate.isconfirmed and firedSetup == "" and activeCycleType != "NONE" and c
 // Emit Webhook Alerts (once per 15m bar close)
 // ============================================================================
 if barstate.isconfirmed and firedSetup != ""
-    string tradePayload = f_trade_json(firedSetup, firedSetupType, firedState, firedTier, firedSide, close, firedSL, firedTP, firedRR, firedHtfAch, firedLtfAch, firedCycleType, firedSlAnchor, firedMss1h, firedOriginTf, firedOriginType, firedOriginAch)
+    string tradePayload = f_trade_json(firedSetup, firedSetupType, firedState, firedTier, firedSide, firedOrderType, firedEntryMode, firedEntry, close, firedSL, firedSlTight, firedSlSafe, firedRiskDist, firedRiskPips, firedTP, firedRR, firedEntryWhy, firedHtfAch, firedLtfAch, firedCycleType, firedSlAnchor, firedMss1h, firedOriginTf, firedOriginType, firedOriginAch)
     alert(tradePayload, alert.freq_once_per_bar_close)
 
     if showVisuals
         color sigColor = firedState == "STATE_C_PYRAMID" ? color.new(color.aqua, 0) : (firedSide == "LONG" ? color.new(color.green, 0) : color.new(color.red, 0))
-        string lblTxt  = firedSide + " [" + firedState + "]\n" + firedSetup + "\nHTF Ach:" + (firedHtfAch ? "Y" : "N") + " LTF Ach:" + (firedLtfAch ? "Y" : "N") + "\nSL(" + firedSlAnchor + "): " + str.tostring(firedSL, "#.##") + "\nTP: " + str.tostring(firedTP, "#.##") + " | R:R " + str.tostring(firedRR, "#.##")
+        string lblTxt  = firedOrderType + " [" + firedEntryMode + "]\n" + firedSetup + "\nLimit: " + str.tostring(firedEntry, "#.##") + " | SL(" + firedSlAnchor + "): " + str.tostring(firedSL, "#.##") + "\nTP: " + str.tostring(firedTP, "#.##") + " | R:R " + str.tostring(firedRR, "#.##")
         label.new(bar_index, firedSide == "LONG" ? low : high, lblTxt, style=firedSide == "LONG" ? label.style_label_up : label.style_label_down, color=sigColor, textcolor=color.white, size=size.small)
 
 // Send CLOSE_CHECK on every confirmed 15m bar close
