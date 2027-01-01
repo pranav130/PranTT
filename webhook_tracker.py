@@ -24,11 +24,11 @@ Run locally:
 
 from __future__ import annotations
 
+import asyncio
 import html
 import hmac
 import logging
 import os
-import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -38,12 +38,14 @@ from typing import Any, Dict, Iterator, List, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 import ai_engine
 import alert_worker
 import data_fetcher
+import db_manager
 import shadow_logger
 
 logger = logging.getLogger(__name__)
@@ -130,14 +132,9 @@ def utc_iso_now() -> str:
 
 
 @contextmanager
-def get_db(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
+def get_db(db_path: Path = DB_PATH) -> Iterator[Any]:
+    with db_manager.get_db(db_path) as conn:
         yield conn
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
@@ -1350,7 +1347,8 @@ def validate_3state_trade_payload(
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
-    logger.info("Initialized SQLite database at %s", DB_PATH)
+    backend = db_manager.db_backend_name(DB_PATH)
+    logger.info("Initialized %s database (%s)", backend, DB_PATH if backend == "sqlite" else "DATABASE_URL")
     if os.getenv("AUTO_SET_TELEGRAM_WEBHOOK", "").strip().lower() in ("1", "true", "yes"):
         res = register_telegram_webhook()
         logger.info("Telegram setWebhook startup registration: %s", res)
@@ -1364,9 +1362,11 @@ def root() -> Dict[str, str]:
 @app.get("/health")
 def health() -> Dict[str, Any]:
     init_db()
+    backend = db_manager.db_backend_name(DB_PATH)
     return {
         "status": "ok",
-        "db_path": str(DB_PATH),
+        "db_backend": backend,
+        "db_path": str(DB_PATH) if backend == "sqlite" else "DATABASE_URL",
         "utc_time": utc_iso_now(),
         "ist_time": alert_worker.format_ist(),
     }
@@ -2128,6 +2128,147 @@ def tv_webhook(payload: WebhookPayload) -> Dict[str, Any]:
         status_code=400,
         detail=f"Unsupported action '{payload.action}'. Expected NEW_TRADE or CLOSE_CHECK.",
     )
+
+
+# ------------------------------------------------------------------------------
+# Single-Service Reverse Proxy: /dashboard -> internal Streamlit (127.0.0.1:8501)
+# ------------------------------------------------------------------------------
+
+STREAMLIT_INTERNAL_HOST = os.getenv("STREAMLIT_INTERNAL_HOST", "127.0.0.1")
+STREAMLIT_INTERNAL_PORT = int(os.getenv("STREAMLIT_INTERNAL_PORT", "8501"))
+_STREAMLIT_HTTP_BASE = f"http://{STREAMLIT_INTERNAL_HOST}:{STREAMLIT_INTERNAL_PORT}"
+_STREAMLIT_WS_BASE = f"ws://{STREAMLIT_INTERNAL_HOST}:{STREAMLIT_INTERNAL_PORT}"
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-encoding",
+        "content-length",
+    }
+)
+
+
+@app.get("/dashboard")
+async def dashboard_redirect() -> RedirectResponse:
+    """Redirect bare /dashboard to /dashboard/ so Streamlit baseUrlPath resolves cleanly."""
+    return RedirectResponse(url="/dashboard/", status_code=307)
+
+
+@app.api_route(
+    "/dashboard/{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def proxy_streamlit_http(request: Request, path: str) -> Response:
+    """Reverse-proxy HTTP requests under /dashboard/* to internal Streamlit on port 8501."""
+    try:
+        import httpx
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Reverse proxy requires `httpx`. Install with `pip install httpx`.",
+        ) from exc
+
+    query = f"?{request.url.query}" if request.url.query else ""
+    target_url = f"{_STREAMLIT_HTTP_BASE}/dashboard/{path}{query}"
+    fwd_headers = {
+        k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    body = await request.body()
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=60.0) as client:
+            upstream = await client.request(
+                method=request.method,
+                url=target_url,
+                headers=fwd_headers,
+                content=body,
+            )
+    except httpx.ConnectError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Streamlit dashboard is not running on {_STREAMLIT_HTTP_BASE}. "
+                "Start the combined service via `bash start.sh`."
+            ),
+        ) from exc
+
+    resp_headers = {
+        k: v for k, v in upstream.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=resp_headers,
+        media_type=upstream.headers.get("content-type"),
+    )
+
+
+@app.websocket("/dashboard/{path:path}")
+async def proxy_streamlit_ws(websocket: WebSocket, path: str) -> None:
+    """Reverse-proxy WebSocket traffic (e.g. _stcore/stream) to internal Streamlit on port 8501."""
+    try:
+        import websockets
+    except ImportError:
+        await websocket.close(code=1011, reason="websockets package missing")
+        return
+
+    query = f"?{websocket.url.query}" if websocket.url.query else ""
+    upstream_url = f"{_STREAMLIT_WS_BASE}/dashboard/{path}{query}"
+
+    subprotocols = websocket.headers.get("sec-websocket-protocol")
+    proto_list = [p.strip() for p in subprotocols.split(",") if p.strip()] if subprotocols else None
+    accepted_proto = proto_list[0] if proto_list else None
+    await websocket.accept(subprotocol=accepted_proto)
+
+    try:
+        connect_kwargs: Dict[str, Any] = {"max_size": None}
+        if proto_list:
+            connect_kwargs["subprotocols"] = proto_list
+
+        async with websockets.connect(upstream_url, **connect_kwargs) as upstream:
+            async def client_to_upstream() -> None:
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        if msg.get("text") is not None:
+                            await upstream.send(msg["text"])
+                        elif msg.get("bytes") is not None:
+                            await upstream.send(msg["bytes"])
+                except WebSocketDisconnect:
+                    pass
+
+            async def upstream_to_client() -> None:
+                async for msg in upstream:
+                    if isinstance(msg, bytes):
+                        await websocket.send_bytes(msg)
+                    else:
+                        await websocket.send_text(msg)
+
+            done, pending = await asyncio.wait(
+                [
+                    asyncio.create_task(client_to_upstream()),
+                    asyncio.create_task(upstream_to_client()),
+                ],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+    except Exception as exc:
+        logger.debug("Dashboard WebSocket proxy closed for %s: %s", upstream_url, exc)
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

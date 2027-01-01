@@ -1,1 +1,1 @@
-web: uvicorn webhook_tracker:app --host 0.0.0.0 --port $PORT
+web: bash start.sh

@@ -25,7 +25,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +37,7 @@ from dotenv import load_dotenv
 
 import ai_engine
 import data_fetcher
+import db_manager
 import shadow_logger
 import smc_detector
 from strategy_backtester import load_watchlist
@@ -1412,7 +1412,7 @@ def run_weekly_audit(
     each report privately to that specific `user_id` only.
     """
     target_db = Path(db_path) if db_path else (PROJECT_DIR / "xauusd_trades.db")
-    if not target_db.exists():
+    if not db_manager.is_postgres(target_db) and not target_db.exists():
         return {
             "status": "error",
             "error": f"Database not found: {target_db}",
@@ -1422,9 +1422,7 @@ def run_weekly_audit(
             "users": {},
         }
 
-    conn = sqlite3.connect(str(target_db))
-    conn.row_factory = sqlite3.Row
-    try:
+    with db_manager.get_db(target_db) as conn:
         tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "user_profiles" not in tables:
             conn.execute(
@@ -1523,8 +1521,6 @@ def run_weekly_audit(
                 "telegram_sent": telegram_sent,
                 "telegram_detail": telegram_detail,
             }
-    finally:
-        conn.close()
 
     return {
         "status": "ok",

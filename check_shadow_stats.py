@@ -8,9 +8,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+import db_manager
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = PROJECT_DIR / "xauusd_trades.db"
@@ -25,7 +26,7 @@ def _verdict(resolved: int, win_rate: float) -> str:
     return "KEEP SHADOWING"
 
 
-def _query_section(conn: sqlite3.Connection, last_90_days: bool) -> List[Dict[str, object]]:
+def _query_section(conn: Any, last_90_days: bool) -> List[Dict[str, object]]:
     where_clause = "WHERE datetime(formed_at) >= datetime('now', '-90 days')" if last_90_days else ""
     sql = f"""
         SELECT
@@ -147,7 +148,7 @@ def _format_table(title: str, rows: List[Dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
-def _query_trades_by_state(conn: sqlite3.Connection, last_90_days: bool) -> List[Dict[str, object]]:
+def _query_trades_by_state(conn: Any, last_90_days: bool) -> List[Dict[str, object]]:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
     has_state = "setup_state" in cols
     state_expr = "COALESCE(NULLIF(TRIM(setup_state), ''), 'LEGACY_UNCLASSIFIED')" if has_state else "'LEGACY_UNCLASSIFIED'"
@@ -231,14 +232,15 @@ def _format_state_table(title: str, rows: List[Dict[str, object]]) -> str:
 
 def main(db_path: Optional[Path] = None) -> int:
     target = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
-    if not target.exists():
+    use_pg = db_manager.is_postgres(target)
+    if not use_pg and not target.exists():
         print(f"Database not found: {target}")
         return 1
 
+    db_label = "PostgreSQL (DATABASE_URL)" if use_pg else str(target)
+
     # Open strictly read-only so this script can never alter the database
-    conn = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
+    with db_manager.get_db(target, readonly=True) as conn:
         tables = {
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -249,20 +251,18 @@ def main(db_path: Optional[Path] = None) -> int:
         if has_shadow:
             rows_90d = _query_section(conn, last_90_days=True)
             rows_all = _query_section(conn, last_90_days=False)
-            print(f"Shadow 1H Continuation OB Stats | DB: {target}")
+            print(f"Shadow 1H Continuation OB Stats | DB: {db_label}")
             print(_format_table("Last 90 Days", rows_90d))
             print(_format_table("All-Time", rows_all))
         else:
-            print("Table 'shadow_continuation_obs' does not exist yet in:", target)
+            print("Table 'shadow_continuation_obs' does not exist yet in:", db_label)
 
         if has_trades:
             state_90d = _query_trades_by_state(conn, last_90_days=True)
             state_all = _query_trades_by_state(conn, last_90_days=False)
-            print(f"\nLive/Historical Trades by Setup State | DB: {target}")
+            print(f"\nLive/Historical Trades by Setup State | DB: {db_label}")
             print(_format_state_table("Last 90 Days (by setup_state)", state_90d))
             print(_format_state_table("All-Time (by setup_state)", state_all))
-    finally:
-        conn.close()
 
     print()
     return 0

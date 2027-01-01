@@ -9,11 +9,12 @@ table inside the existing `xauusd_trades.db` SQLite database.
 from __future__ import annotations
 
 import logging
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
+
+import db_manager
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +56,9 @@ def _normalize_iso(raw_ts: Any) -> str:
 
 
 @contextmanager
-def _get_conn(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
+def _get_conn(db_path: Path = DB_PATH) -> Iterator[Any]:
+    with db_manager.get_db(db_path) as conn:
         yield conn
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def init_shadow_table(db_path: Optional[Path] = None) -> None:
