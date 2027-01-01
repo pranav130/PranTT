@@ -18,12 +18,15 @@ CLI Usage:
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+
 import argparse
 import csv
 import html
 import json
 import logging
-import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -691,7 +694,7 @@ def format_alert_message(
     )
 
 
-def _send_single_telegram_photo(
+def _send_single_telegram_photo_with_id(
     url: str,
     chat_id: str,
     img_file: Path,
@@ -701,7 +704,7 @@ def _send_single_telegram_photo(
     timeouts: Tuple[int, ...],
     backoff_seconds: Tuple[float, ...],
     reply_markup: Optional[Dict[str, Any]] = None,
-) -> Tuple[bool, str]:
+) -> Tuple[bool, str, Optional[int]]:
     form_data: Dict[str, Any] = {
         "chat_id": chat_id,
         "caption": safe_caption,
@@ -721,8 +724,15 @@ def _send_single_telegram_photo(
                     timeout=(timeout, timeout),
                 )
             if resp.status_code == 200:
+                msg_id: Optional[int] = None
+                try:
+                    raw_id = (resp.json().get("result") or {}).get("message_id")
+                    if raw_id is not None:
+                        msg_id = int(raw_id)
+                except Exception:
+                    msg_id = None
                 logger.info("Telegram sendPhoto [%s] -> HTTP 200 OK (attempt %d/%d)", chat_id, attempt, max_retries)
-                return True, f"{chat_id}: Photo OK (HTTP 200, attempt {attempt}/{max_retries})"
+                return True, f"{chat_id}: Photo OK (HTTP 200, attempt {attempt}/{max_retries})", msg_id
 
             desc = _telegram_error_description(resp)
             if resp.status_code == 429 or resp.status_code >= 500:
@@ -738,11 +748,11 @@ def _send_single_telegram_photo(
                     time.sleep(wait)
                     continue
                 logger.error("Telegram sendPhoto [%s] -> FAILED %s", chat_id, last_error)
-                return False, f"{chat_id}: {last_error}"
+                return False, f"{chat_id}: {last_error}", None
 
             err = f"HTTP {resp.status_code}: {desc}"
             logger.error("Telegram sendPhoto [%s] -> FAILED %s", chat_id, err)
-            return False, f"{chat_id}: {err}"
+            return False, f"{chat_id}: {err}", None
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
@@ -754,13 +764,38 @@ def _send_single_telegram_photo(
         except requests.exceptions.RequestException as exc:
             err = f"RequestException: {exc}"
             logger.error("Telegram sendPhoto [%s] -> FAILED %s", chat_id, err)
-            return False, f"{chat_id}: {err}"
+            return False, f"{chat_id}: {err}", None
 
     logger.error("Telegram sendPhoto [%s] -> FAILED after %d attempts: %s", chat_id, max_retries, last_error)
-    return False, f"{chat_id}: Failed after {max_retries} attempts ({last_error})"
+    return False, f"{chat_id}: Failed after {max_retries} attempts ({last_error})", None
 
 
-def send_telegram_photo(
+def _send_single_telegram_photo(
+    url: str,
+    chat_id: str,
+    img_file: Path,
+    safe_caption: str,
+    parse_mode: str,
+    max_retries: int,
+    timeouts: Tuple[int, ...],
+    backoff_seconds: Tuple[float, ...],
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    ok, detail, _ = _send_single_telegram_photo_with_id(
+        url,
+        chat_id,
+        img_file,
+        safe_caption,
+        parse_mode,
+        max_retries,
+        timeouts,
+        backoff_seconds,
+        reply_markup=reply_markup,
+    )
+    return ok, detail
+
+
+def send_telegram_photo_with_id(
     image_path: Path | str,
     caption: str,
     parse_mode: str = "HTML",
@@ -769,10 +804,10 @@ def send_telegram_photo(
     backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
     reply_markup: Optional[Dict[str, Any]] = None,
     target_chat_ids: Optional[List[str]] = None,
-) -> Tuple[bool, str]:
+) -> Tuple[bool, str, Optional[int]]:
     """
     Send a PNG image with caption via Telegram Bot API `sendPhoto` to one or more
-    comma-separated Chat IDs in TELEGRAM_CHAT_ID independently.
+    comma-separated Chat IDs independently, returning `(ok, detail, primary_message_id)`.
     """
     token = _get_env_or_st_secret("TELEGRAM_BOT_TOKEN")
     chat_ids = (
@@ -782,13 +817,13 @@ def send_telegram_photo(
     )
 
     if not token or token == "your_telegram_bot_token_here":
-        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env."
+        return False, "TELEGRAM_BOT_TOKEN is missing or placeholder in .env.", None
     if not chat_ids:
-        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env."
+        return False, "TELEGRAM_CHAT_ID is missing or placeholder in .env.", None
 
     img_file = Path(image_path)
     if not img_file.exists():
-        return False, f"Image file not found: {img_file}"
+        return False, f"Image file not found: {img_file}", None
 
     # Guard against cutting HTML tags in half when Telegram enforces the 1024-char caption limit
     if len(caption) > 1024:
@@ -805,8 +840,9 @@ def send_telegram_photo(
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
     delivered = 0
     details: List[str] = []
+    primary_msg_id: Optional[int] = None
     for cid in chat_ids:
-        ok, detail = _send_single_telegram_photo(
+        ok, detail, msg_id = _send_single_telegram_photo_with_id(
             url,
             cid,
             img_file,
@@ -819,9 +855,38 @@ def send_telegram_photo(
         )
         if ok:
             delivered += 1
+            if primary_msg_id is None and msg_id is not None:
+                primary_msg_id = msg_id
         details.append(detail)
 
-    return (delivered > 0), f"Photo delivered {delivered}/{len(chat_ids)} | " + "; ".join(details)
+    return (delivered > 0), f"Photo delivered {delivered}/{len(chat_ids)} | " + "; ".join(details), primary_msg_id
+
+
+def send_telegram_photo(
+    image_path: Path | str,
+    caption: str,
+    parse_mode: str = "HTML",
+    max_retries: int = 3,
+    timeouts: Tuple[int, ...] = (15, 25, 35),
+    backoff_seconds: Tuple[float, ...] = (2.0, 5.0, 10.0),
+    reply_markup: Optional[Dict[str, Any]] = None,
+    target_chat_ids: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
+    """
+    Send a PNG image with caption via Telegram Bot API `sendPhoto` to one or more
+    comma-separated Chat IDs in TELEGRAM_CHAT_ID independently.
+    """
+    ok, detail, _ = send_telegram_photo_with_id(
+        image_path,
+        caption=caption,
+        parse_mode=parse_mode,
+        max_retries=max_retries,
+        timeouts=timeouts,
+        backoff_seconds=backoff_seconds,
+        reply_markup=reply_markup,
+        target_chat_ids=target_chat_ids,
+    )
+    return ok, detail
 
 
 def generate_setup_chart(
@@ -1237,7 +1302,7 @@ def send_webhook_alert(
         )
         if chart_path is not None:
             try:
-                ok, detail = send_telegram_photo(
+                ok, detail, msg_id = send_telegram_photo_with_id(
                     chart_path,
                     caption=msg,
                     parse_mode="HTML",
@@ -1245,7 +1310,7 @@ def send_webhook_alert(
                     target_chat_ids=target_chat_ids,
                 )
                 if ok:
-                    return True, detail, None
+                    return True, detail, msg_id
                 logger.warning("sendPhoto failed (%s); falling back to sendMessage.", detail)
             finally:
                 try:
